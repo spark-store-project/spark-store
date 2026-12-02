@@ -1,7 +1,21 @@
 #!/bin/bash
 # Single-line aria2 progress renderer for aptss.
 # Usage: ss-apt-fast-progress <DLLIST> <DLDIR>
-# Exit codes: 0 success, 1 download error, 2 setup failure (caller should fall back).
+# Exit codes: 0 success, 1 download error, 2 setup failure (caller should fall back),
+#             130 interrupted by signal.
+#
+# 进度语义：显示整批包的整体进度（已下载字节 / 总字节），
+# 不再显示某一个文件的进度——并发下载时单个文件的进度会来回跳，容易误导。
+#
+# 诊断信息：下载失败、或长时间没有下载速度（源连不上）时会输出纯文本提示，
+# 带上文件名与正在尝试的源，便于排查服务器问题。提示行不含 "%"，不会被上层
+# 误当成进度解析。
+#
+# 环境变量：
+#   APTF_TOTAL_SIZE        本批任务的总下载字节数（0/未设置表示未知，退化为已获知大小之和）
+#   APTSS_PROGRESS_FORMAT  =json 时输出 #APM_PROGRESS JSON 行（无 TTY 也可用）
+#   APTF_MAXNUM / APTF_MAXCONN / APTF_SPLIT / APTF_MINSPLIT / APTF_PIECEALGO  下载参数
+#   APTF_STALL_TIMEOUT     连续多少秒没有下载速度就提示（默认 15）
 
 DLLIST="${1:-}"
 DLDIR="${2:-.}"
@@ -17,13 +31,105 @@ MAXCONN="${APTF_MAXCONN:-10}"
 SPLIT="${APTF_SPLIT:-8}"
 MINSPLIT="${APTF_MINSPLIT:-1M}"
 PIECEALGO="${APTF_PIECEALGO:-default}"
+TOTAL_SIZE_HINT="${APTF_TOTAL_SIZE:-0}"
+
+# 从配置的 _DOWNLOADER 里取出全局 aria2 参数，保证行为和配置文件一致
+# （超时、重试次数、证书校验、user-agent 等）。
+# 并发数/split/max-conn/min-split-size/piece-selector 由本脚本按任务下发，
+# -i 的下载列表则由下面的 DLLIST 解析替代，所以这些参数要剔除。
+declare -a ARIA2_GLOBAL_ARGS=()
+parse_downloader_args() {
+    local raw="${APTF_DOWNLOADER:-}"
+    [ -n "$raw" ] || return 0
+    local -a tokens=()
+    # shellcheck disable=SC2206
+    eval "tokens=($raw)" 2>/dev/null || return 0
+    local i=0 t n
+    while [ "$i" -lt "${#tokens[@]}" ]; do
+        t="${tokens[$i]}"
+        n=$((i + 1))
+        case "$t" in
+            aria2c | aria2c.exe) ;;
+            -i | --input-file) i=$((i + 2)); continue ;;
+            -j | --max-concurrent-downloads) i=$((i + 2)); continue ;;
+            -s | --split) i=$((i + 2)); continue ;;
+            -x | --max-connection-per-server) i=$((i + 2)); continue ;;
+            -i* | --input-file=*) ;;
+            -j*) ;;
+            -s[0-9]* | -x[0-9]*) ;;
+            --max-concurrent-downloads=* | --split=* | --max-connection-per-server=*) ;;
+            --min-split-size=* | --stream-piece-selector=*) ;;
+            -Z | --force-sequential=true) ;;
+            -c | --continue) ;;
+            *)
+                ARIA2_GLOBAL_ARGS+=("$t")
+                case "$t" in
+                    --connect-timeout | --timeout | --max-tries | --retry-wait | --lowest-speed-limit | --user-agent | --http-user | --http-passwd)
+                        [ "$n" -lt "${#tokens[@]}" ] && ARIA2_GLOBAL_ARGS+=("${tokens[$n]}")
+                        i=$((i + 2))
+                        continue
+                        ;;
+                esac
+                ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
+# 取某个 aria2 参数的值（支持 --k=v 与 --k v 两种写法）
+downloader_arg_value() { # 参数名 默认值
+    local key="$1" fallback="$2" i t
+    for ((i = 0; i < ${#ARIA2_GLOBAL_ARGS[@]}; i++)); do
+        t="${ARIA2_GLOBAL_ARGS[$i]}"
+        case "$t" in
+            "$key"=*)
+                printf '%s\n' "${t#*=}"
+                return 0
+                ;;
+            "$key")
+                printf '%s\n' "${ARIA2_GLOBAL_ARGS[$((i + 1))]:-$fallback}"
+                return 0
+                ;;
+        esac
+    done
+    printf '%s\n' "$fallback"
+}
+
+parse_downloader_args
+
+# 超时相关参数全部沿用配置：配置里 --timeout 是"多久没有数据就断开"，
+# --max-tries 是重试次数。两者都到位后，源挂掉时 aria2 会自己判死，
+# 我们再兜一层 watchdog，避免任何情况下的无限等待。
+DL_TIMEOUT="$(downloader_arg_value --timeout 40)"
+DL_CONNECT_TIMEOUT="$(downloader_arg_value --connect-timeout 30)"
+DL_MAX_TRIES="$(downloader_arg_value --max-tries 1)"
+case "$DL_TIMEOUT" in '' | *[!0-9]*) DL_TIMEOUT=40 ;; esac
+case "$DL_CONNECT_TIMEOUT" in '' | *[!0-9]*) DL_CONNECT_TIMEOUT=30 ;; esac
+case "$DL_MAX_TRIES" in '' | *[!0-9]*) DL_MAX_TRIES=1 ;; esac
+[ "$DL_TIMEOUT" -ge 5 ] || DL_TIMEOUT=40
+[ "$DL_CONNECT_TIMEOUT" -ge 5 ] || DL_CONNECT_TIMEOUT=30
+# 单个包"无任何字节增长"多久就放弃：给 aria2 留出按配置重试的时间，再多等 10 秒
+JOB_STALL_TIMEOUT=$((DL_TIMEOUT * (DL_MAX_TRIES + 1) + 10))
+# 整体无速度提示的阈值沿用同一份配置
+STALL_TIMEOUT="${APTF_STALL_TIMEOUT:-$DL_TIMEOUT}"
 
 case "${MAXNUM}" in '' | *[!0-9]*) MAXNUM=5 ;; esac
 case "${MAXCONN}" in '' | *[!0-9]*) MAXCONN=10 ;; esac
 case "${SPLIT}" in '' | *[!0-9]*) SPLIT=8 ;; esac
+case "${TOTAL_SIZE_HINT}" in '' | *[!0-9]*) TOTAL_SIZE_HINT=0 ;; esac
+case "${STALL_TIMEOUT}" in '' | *[!0-9]*) STALL_TIMEOUT=15 ;; esac
 [ "$MAXNUM" -ge 1 ] || MAXNUM=5
 [ "$MAXCONN" -ge 1 ] || MAXCONN=10
 [ "$SPLIT" -ge 1 ] || SPLIT=8
+[ "$STALL_TIMEOUT" -ge 5 ] || STALL_TIMEOUT=5
+
+# JSON 模式下降低刷新频率，避免给控制中心刷日志
+POLL_INTERVAL=0.2
+[ "$JSON_MODE" = "1" ] && POLL_INTERVAL=0.5
+# 每批提交多少个 URI，避免单次 multicall 请求体过大
+ADD_BATCH=50
+# 端口被占用时最多尝试几个端口
+RPC_PORT_ATTEMPTS=5
 
 json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -39,18 +145,6 @@ free_port() {
         fi
     done
     printf '6800\n'
-}
-
-rpc() { # port secret method extra
-    local port="$1" secret="$2" method="$3" extra="${4:-}"
-    curl --noproxy '*' -fsS --max-time 3 \
-        -H 'Content-Type: application/json' \
-        -d "{\"jsonrpc\":\"2.0\",\"id\":\"aptss\",\"method\":\"$method\",\"params\":[\"token:$secret\"$extra]}" \
-        "http://127.0.0.1:$port/jsonrpc" 2>/dev/null
-}
-
-json_field() {
-    printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\([^"]*\)".*/\1/p'
 }
 
 human() {
@@ -71,7 +165,7 @@ term_cols() {
     printf '%s\n' "$c"
 }
 
-# Parse aria2 input-format DLLIST into jobs.
+# 解析 aria2 输入格式的 DLLIST
 declare -a JOB_URIS=() JOB_OUT=() JOB_CHECKSUM=() JOB_NUMURLS=()
 cur_uris=""
 cur_out=""
@@ -114,122 +208,270 @@ flush_job
 JOB_TOTAL="${#JOB_URIS[@]}"
 [ "$JOB_TOTAL" -gt 0 ] || exit 2
 
-LOG="$(mktemp "${TMPDIR:-/tmp}/aptss-progress.XXXXXX" 2>/dev/null || echo /dev/null)"
-PORT="$(free_port)"
-SECRET="aptss${RANDOM}${RANDOM}$$"
-aria2c --no-conf --enable-rpc=true --rpc-listen-all=false \
-    --rpc-listen-port="$PORT" --rpc-secret="$SECRET" \
-    --max-concurrent-downloads="$MAXNUM" --summary-interval=0 \
-    --console-log-level=error --file-allocation=none \
-    --dir="$DLDIR" >/dev/null 2>>"$LOG" &
-RPC_PID=$!
-cleanup() {
-    kill "$RPC_PID" 2>/dev/null || true
-    wait "$RPC_PID" 2>/dev/null || true
-    [ "${LOG:-/dev/null}" != "/dev/null" ] && rm -f -- "$LOG"
-    [ "${JSON_MODE:-0}" = "1" ] || printf '\033[?25h' >&2 2>/dev/null || true
+# 任务显示名：文件名去掉 .deb 与版本后缀
+job_label() { # idx
+    local out="${JOB_OUT[$1]:-}"
+    [ -n "$out" ] || out="$(basename "${JOB_URIS[$1]%%$'\n'*}")"
+    out="${out##*/}"
+    out="${out%.deb}"
+    printf '%s' "${out%%_*}"
 }
-trap cleanup EXIT INT TERM
 
-ok=0
-for i in $(seq 1 50); do
-    if rpc "$PORT" "$SECRET" aria2.getVersion "" >/dev/null; then
-        ok=1
-        break
-    fi
-    kill -0 "$RPC_PID" 2>/dev/null || break
-    sleep 0.1
-done
-if [ "$ok" != "1" ]; then
-    exit 2
-fi
-
-declare -a GIDS=()
-for idx in "${!JOB_URIS[@]}"; do
-    urls_json=""
+# 某个任务在尝试的源（去重后的主机名）
+job_mirrors() { # idx
+    local job="${JOB_URIS[$1]}" u h hosts=""
     while IFS= read -r u; do
         [ -n "$u" ] || continue
-        [ -n "$urls_json" ] && urls_json+=","
-        urls_json+="\"$(json_escape "$u")\""
-    done <<< "${JOB_URIS[$idx]}"
-    out="${JOB_OUT[$idx]}"
-    [ -n "$out" ] || out="$(basename "${JOB_URIS[$idx]%%$'\n'*}")"
-    out_e="$(json_escape "$out")"
-    dir_e="$(json_escape "$DLDIR")"
-    opts="{\"dir\":\"$dir_e\",\"out\":\"$out_e\",\"split\":\"$SPLIT\",\"max-connection-per-server\":\"$MAXCONN\",\"min-split-size\":\"$MINSPLIT\",\"stream-piece-selector\":\"$PIECEALGO\",\"continue\":\"true\",\"max-tries\":\"0\",\"connect-timeout\":\"60\",\"timeout\":\"600\""
-    if [ -n "${JOB_CHECKSUM[$idx]}" ]; then
-        opts+=",\"checksum\":\"$(json_escape "${JOB_CHECKSUM[$idx]}")\""
+        h="${u#*://}"
+        h="${h%%/*}"
+        [ -n "$h" ] || continue
+        case ", $hosts," in *", $h,"*) continue ;; esac
+        hosts="${hosts:+$hosts, }$h"
+    done <<< "$job"
+    printf '%s' "$hosts"
+}
+
+# 整批任务涉及的所有源
+ALL_MIRRORS="$(
+    for i in "${!JOB_URIS[@]}"; do
+        job_mirrors "$i"
+        printf '\n'
+    done | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u | tr '\n' ' '
+)"
+ALL_MIRRORS="${ALL_MIRRORS% }"
+
+LOG="$(mktemp "${TMPDIR:-/tmp}/aptss-progress.XXXXXX" 2>/dev/null || echo /dev/null)"
+# aria2 自己的日志（记录每个 URI 的失败原因），和进程 stderr 分开存
+ARIA2_LOG="${LOG}.aria2"
+PORT=""
+SECRET=""
+RPC_PID=""
+CURSOR_HIDDEN=0
+INTERRUPTED=0
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    [[ -n "${ARIA2_LOG:-}" && "$ARIA2_LOG" != "/dev/null" ]] && rm -f -- "$ARIA2_LOG"
+    if [ -n "$RPC_PID" ]; then
+        # 先礼后兵：给 aria2c 一点时间自己退出，不留残余下载进程
+        kill -TERM "$RPC_PID" 2>/dev/null || true
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$RPC_PID" 2>/dev/null || break
+            sleep 0.05
+        done
+        kill -KILL "$RPC_PID" 2>/dev/null || true
+        wait "$RPC_PID" 2>/dev/null || true
     fi
-    opts+="}"
-    resp="$(rpc "$PORT" "$SECRET" aria2.addUri ",[$urls_json],$opts")" || exit 2
-    gid="$(json_field "$resp" result)"
-    [ -n "$gid" ] || exit 2
-    GIDS+=("$gid")
+    [ "${LOG:-/dev/null}" != "/dev/null" ] && rm -f -- "$LOG"
+    if [ "$CURSOR_HIDDEN" = "1" ]; then
+        printf '\n\033[?25h' >&2 2>/dev/null || true
+    fi
+}
+
+# 注意：trap 里必须 exit，否则 bash 执行完 trap 会继续跑主循环，
+# 导致 Ctrl+C 之后进度脚本卡住、下载看似无法终止。
+trap cleanup EXIT
+trap 'INTERRUPTED=1; exit 130' INT TERM HUP
+
+rpc() { # body
+    printf '%s' "$1" | curl --noproxy '*' -fsS --max-time 3 \
+        -H 'Content-Type: application/json' -d @- \
+        "http://127.0.0.1:$PORT/jsonrpc" 2>/dev/null
+}
+
+# 提示信息：不能破坏单行进度显示，也不能含 "%"
+notice() {
+    if [ "$JSON_MODE" != "1" ] && [ "$CURSOR_HIDDEN" = "1" ]; then
+        printf '\r\033[K' >&2
+    fi
+    printf '%s\n' "$1" >&2
+}
+
+# 启动 aria2c RPC 守护进程。
+# 端口是随机挑的，可能和同时运行的 apm/另一个 aptss 撞车，所以：
+#   - 启动后用带 token 的 getVersion 校验，只有真正属于本进程的守护进程才算成功；
+#   - 失败就换端口重试，绝不把别的实例的 RPC 当自己的用。
+start_aria2_rpc() {
+    local attempt port secret i resp
+    for ((attempt = 1; attempt <= RPC_PORT_ATTEMPTS; attempt++)); do
+        port="$(free_port)"
+        secret="aptss${RANDOM}${RANDOM}$$${attempt}"
+        aria2c --no-conf --enable-rpc=true --rpc-listen-all=false \
+            --rpc-listen-port="$port" --rpc-secret="$secret" \
+            --max-concurrent-downloads="$MAXNUM" --summary-interval=0 \
+            --console-log-level=error --file-allocation=none \
+            --log="$ARIA2_LOG" --log-level=warn \
+            "${ARIA2_GLOBAL_ARGS[@]}" \
+            --dir="$DLDIR" >/dev/null 2>>"$LOG" &
+        RPC_PID=$!
+        PORT="$port"
+        SECRET="$secret"
+        for i in $(seq 1 50); do
+            resp="$(rpc '{"jsonrpc":"2.0","id":"aptss","method":"aria2.getVersion","params":["token:'"$SECRET"'"]}')"
+            case "$resp" in
+                *'"result"'*) return 0 ;;
+            esac
+            kill -0 "$RPC_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        # 端口被占用或启动失败：清理后换端口重试
+        kill -TERM "$RPC_PID" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$RPC_PID" 2>/dev/null || true
+        wait "$RPC_PID" 2>/dev/null || true
+        RPC_PID=""
+    done
+    return 1
+}
+
+start_aria2_rpc || exit 2
+
+# 批量提交下载任务：一次 system.multicall 提交一批 addUri，
+# 避免像以前那样每个包一次 RPC（200 个包要 200 次 curl 往返）。
+declare -a GIDS=() GID_MISSING=()
+idx=0
+while [ "$idx" -lt "$JOB_TOTAL" ]; do
+    end=$((idx + ADD_BATCH))
+    [ "$end" -gt "$JOB_TOTAL" ] && end="$JOB_TOTAL"
+    body='{"jsonrpc":"2.0","id":"aptss","method":"system.multicall","params":[['
+    first=1
+    j="$idx"
+    while [ "$j" -lt "$end" ]; do
+        urls_json=""
+        while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            [ -n "$urls_json" ] && urls_json+=","
+            urls_json+="\"$(json_escape "$u")\""
+        done <<< "${JOB_URIS[$j]}"
+        out="${JOB_OUT[$j]}"
+        [ -n "$out" ] || out="$(basename "${JOB_URIS[$j]%%$'\n'*}")"
+        # 超时/重试等全局参数已由配置里的 _DOWNLOADER 带入（见 ARIA2_GLOBAL_ARGS），
+        # 这里只放每个任务自己的差异项，避免和配置里的值打架。
+        opts="{\"dir\":\"$(json_escape "$DLDIR")\",\"out\":\"$(json_escape "$out")\",\"split\":\"$SPLIT\",\"max-connection-per-server\":\"$MAXCONN\",\"min-split-size\":\"$MINSPLIT\",\"stream-piece-selector\":\"$PIECEALGO\",\"continue\":\"true\""
+        if [ -n "${JOB_CHECKSUM[$j]}" ]; then
+            opts+=",\"checksum\":\"$(json_escape "${JOB_CHECKSUM[$j]}")\""
+        fi
+        opts+="}"
+        [ "$first" = "1" ] || body+=','
+        first=0
+        body+="{\"methodName\":\"aria2.addUri\",\"params\":[\"token:$SECRET\",[$urls_json],$opts]}"
+        j=$((j + 1))
+    done
+    body+=']]}'
+
+    resp="$(rpc "$body")" || exit 2
+    [ -n "$resp" ] || exit 2
+
+    # 结果按提交顺序返回：["gid"] 表示成功，{"code":..} 表示失败
+    j="$idx"
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        if [[ "$entry" =~ \"([0-9a-f]{16})\" ]]; then
+            GIDS+=("${BASH_REMATCH[1]}")
+            GID_MISSING+=(0)
+        else
+            GIDS+=("")
+            GID_MISSING+=(1)
+        fi
+        j=$((j + 1))
+    done < <(printf '%s' "$resp" | grep -oE '\["[0-9a-f]{16}"\]|\{"code":[0-9]+[^}]*\}')
+    if [ "$j" -ne "$end" ]; then
+        # 返回体不完整，剩下的任务当作失败，交给上层处理
+        while [ "$j" -lt "$end" ]; do
+            GIDS+=("")
+            GID_MISSING+=(1)
+            j=$((j + 1))
+        done
+    fi
+    idx="$end"
 done
 
-[ "$JSON_MODE" = "1" ] || printf '\033[?25l' >&2
+# 提交阶段就失败的任务直接报出来
+for i in "${!GID_MISSING[@]}"; do
+    if [ "${GID_MISSING[$i]}" = "1" ]; then
+        notice "[aptss] 任务提交失败: $(job_label "$i") (源: $(job_mirrors "$i"))"
+    fi
+done
+
+
+# 预先拼好状态查询的 multicall 模板，之后每轮只发一次请求
+STATUS_BODY='{"jsonrpc":"2.0","id":"aptss","method":"system.multicall","params":[['
+first=1
+for i in "${!GIDS[@]}"; do
+    [ -n "${GIDS[$i]}" ] || continue
+    [ "$first" = "1" ] || STATUS_BODY+=','
+    first=0
+    STATUS_BODY+="{\"methodName\":\"aria2.tellStatus\",\"params\":[\"token:$SECRET\",\"${GIDS[$i]}\",[\"completedLength\",\"totalLength\",\"downloadSpeed\",\"connections\",\"numServers\",\"status\",\"errorCode\",\"errorMessage\"]]}"
+done
+STATUS_BODY+=']]}'
 
 case "${LANGUAGE:-${LANG:-}}" in
-    zh*) SRV_LABEL="源"; CONN_LABEL="连"; DONE_LABEL="完成"; FAIL_LABEL="失败" ;;
-    *) SRV_LABEL="srv"; CONN_LABEL="conn"; DONE_LABEL="done"; FAIL_LABEL="failed" ;;
+    zh*) TOTAL_LABEL="总进度"; DONE_LABEL="完成"; ACTIVE_LABEL="下载中"; FAIL_LABEL="失败" ;;
+    *) TOTAL_LABEL="total"; DONE_LABEL="done"; ACTIVE_LABEL="dl"; FAIL_LABEL="failed" ;;
 esac
 
-declare -a STAT COMP TASK_TOTAL SPEED CONNS SERVERS
-for i in "${!GIDS[@]}"; do
-    STAT[i]=""
-    COMP[i]=0
-    TASK_TOTAL[i]=0
-    SPEED[i]=0
-    CONNS[i]=0
-    SERVERS[i]=0
-done
+# 单包下载时用包名代替"总进度"，信息量更大
+if [ "$JOB_TOTAL" -eq 1 ]; then
+    single_label="$(job_label 0)"
+    [ -n "$single_label" ] && TOTAL_LABEL="$single_label"
+fi
 
-render() { # idx done
-    local idx="$1" is_done="$2" label="$3"
-    local cols max_len pct=0 pct_s bar_width bar empty filled empty_n
-    local got_h total_h speed_h sizes suffix line
-    local srv="${SERVERS[$idx]:-0}" conn="${CONNS[$idx]:-0}"
-    [ "$srv" -eq 0 ] 2>/dev/null && srv="${JOB_NUMURLS[$idx]:-1}"
-    local got="${COMP[$idx]:-0}" total="${TASK_TOTAL[$idx]:-0}"
-    local speed="${SPEED[$idx]:-0}"
-    case "$got" in '' | *[!0-9]*) got=0 ;; esac
-    case "$total" in '' | *[!0-9]*) total=0 ;; esac
-    [ "$total" -gt 0 ] && pct=$((got * 100 / total))
-    [ "$pct" -gt 100 ] && pct=100
-    [ "${#label}" -gt 18 ] && label="${label:0:17}…"
-    got_h="$(human "$got")"
+render() { # comp total speed conns srv active done failed
+    local comp="$1" total="$2" speed="$3" conns="$4" srv="$5"
+    local active="$6" done="$7" failed="$8"
+    local pct="$LAST_PCT"
+    local cols max_len bar_width=0
+    local comp_h total_h speed_h sizes suffix line fixed with_speed=1
+    local task="$TOTAL_LABEL"
+
+    if [ "$total" -gt 0 ]; then
+        pct=$((comp * 100 / total))
+        [ "$pct" -gt 100 ] && pct=100
+        [ "$pct" -lt "$LAST_PCT" ] && pct=$LAST_PCT
+    fi
+    LAST_PCT="$pct"
+
+    local pct_s
+    if [ "$total" -gt 0 ]; then pct_s="${pct}%"; else pct_s="--%"; fi
+
+    comp_h="$(human "$comp")"
     if [ "$total" -gt 0 ]; then
         total_h="$(human "$total")"
-        if [ "${got_h##* }" = "${total_h##* }" ]; then
-            sizes="${got_h% *}/${total_h}"
+        if [ "${comp_h##* }" = "${total_h##* }" ]; then
+            sizes="${comp_h% *}/${total_h}"
         else
-            sizes="${got_h}/${total_h}"
+            sizes="${comp_h}/${total_h}"
         fi
-        pct_s="${pct}%"
     else
-        sizes="${got_h}/?"
-        pct_s="--%"
+        sizes="${comp_h}/?"
     fi
     speed_h="$(human "$speed")"
-    local task_no=$((idx + 1))
-    if [ "$JSON_MODE" = "1" ]; then
-        # 控制中心读取的机器可读进度；数据来自 aria2 RPC
-        printf '#APM_PROGRESS {"task":%s,"tasks":%s,"percent":%s,"speed":%s,"speed_human":"%s/s","servers":%s,"connections":%s,"done":%s}\n' \
-            "$task_no" "$JOB_TOTAL" "$pct" "$speed" "$speed_h" "$srv" "$conn" "$is_done"
-        return
-    fi
-    suffix="${SRV_LABEL}${srv} ${CONN_LABEL}${conn}"
-    if [ "$is_done" = "1" ]; then suffix+=" ${DONE_LABEL}"; fi
-    if [ "$is_done" = "2" ]; then suffix+=" ${FAIL_LABEL}"; fi
+
+    suffix="${DONE_LABEL} ${done}/${JOB_TOTAL}"
+    [ "$active" -gt 0 ] && suffix="${ACTIVE_LABEL} ${active}  ${suffix}"
+    [ "$failed" -gt 0 ] && suffix="${suffix}  ${FAIL_LABEL} ${failed}"
 
     cols="$(term_cols)"
     max_len=$((cols - 6))
     [ "$max_len" -lt 40 ] && max_len=40
-    line="[${task_no}/${JOB_TOTAL}] ${label} ${pct_s}  ${sizes}  ${speed_h}/s  ${suffix}"
-    bar_width=$((max_len - ${#line} - 4))
-    [ "$bar_width" -gt 20 ] && bar_width=20
+
+    fixed="${task} ${pct_s}  ${sizes}  ${speed_h}/s  ${suffix}"
+    # 空间不够时先去掉速度，再压缩后缀
+    if [ "${#fixed}" -gt "$((max_len - 4))" ]; then
+        with_speed=0
+        suffix="${DONE_LABEL} ${done}/${JOB_TOTAL}"
+        [ "$failed" -gt 0 ] && suffix="${suffix} ${FAIL_LABEL} ${failed}"
+        fixed="${task} ${pct_s}  ${sizes}  ${suffix}"
+    fi
+
+    # 剩余空间给进度条；空间太小就只显示百分比
+    bar_width=$((max_len - ${#fixed} - 5))
+    [ "$bar_width" -gt 24 ] && bar_width=24
     [ "$bar_width" -lt 8 ] && bar_width=0
+
     if [ "$bar_width" -gt 0 ]; then
+        local filled empty_n bar empty
         filled=$((pct * bar_width / 100))
         [ "$filled" -gt "$bar_width" ] && filled="$bar_width"
         empty_n=$((bar_width - filled))
@@ -237,69 +479,294 @@ render() { # idx done
         bar="${bar// /█}"
         printf -v empty '%*s' "$empty_n" ''
         empty="${empty// /░}"
-        line="[${task_no}/${JOB_TOTAL}] ${label} ${pct_s} [${bar}${empty}] ${sizes}  ${speed_h}/s  ${suffix}"
+        line="${task} ${pct_s} [${bar}${empty}] ${sizes}"
+        [ "$with_speed" = "1" ] && line+="  ${speed_h}/s"
+        line+="  ${suffix}"
+    else
+        line="$fixed"
     fi
     [ "${#line}" -gt "$max_len" ] && line="${line:0:$max_len}"
+
+    if [ "$CURSOR_HIDDEN" = "0" ]; then
+        printf '\033[?25l' >&2
+        CURSOR_HIDDEN=1
+    fi
     printf '\r\033[K\033[36m%s\033[0m' "$line" >&2
 }
 
-declare -a DONE_FLAG
-last_idx=""
-last_label=""
-while :; do
-    done_count=0
-    current=-1
-    current_label=""
+render_json() { # comp total speed conns srv active done failed finished
+    local comp="$1" total="$2" speed="$3" conns="$4" srv="$5"
+    local active="$6" done="$7" failed="$8" finished="$9"
+    local pct=0 state=0 task_no speed_h
+    if [ "$total" -gt 0 ]; then
+        pct=$((comp * 100 / total))
+        [ "$pct" -gt 100 ] && pct=100
+        [ "$pct" -lt "$LAST_PCT" ] && pct=$LAST_PCT
+    fi
+    LAST_PCT="$pct"
+    task_no=$((done + 1))
+    [ "$task_no" -gt "$JOB_TOTAL" ] && task_no="$JOB_TOTAL"
+    if [ "$finished" = "1" ]; then
+        if [ "$failed" -gt 0 ]; then state=2; else state=1; fi
+    fi
+    speed_h="$(human "$speed")"
+    # percent 是整批任务的整体百分比（0-100），控制中心直接用它画进度条
+    printf '#APM_PROGRESS {"task":%s,"tasks":%s,"percent":%s,"speed":%s,"speed_human":"%s/s","servers":%s,"connections":%s,"done":%s,"completed":%s,"active":%s,"failed":%s}\n' \
+        "$task_no" "$JOB_TOTAL" "$pct" "$speed" "$speed_h" "$srv" "$conns" "$state" "$done" "$active" "$failed"
+}
+
+LAST_PCT=0
+LAST_COMP=0
+LAST_DENOM=0
+LAST_DONE=0
+LAST_FAILED=0
+consecutive_fail=0
+stall_start=0
+stall_last_warn=0
+declare -A ERR_REPORTED=()
+declare -A MIRROR_REPORTED=()
+declare -A JOB_LAST_BYTES=()
+declare -A JOB_STALL_SINCE=()
+declare -A JOB_STALLED=()
+declare -A JOB_BYTES=()
+declare -A JOB_STATUS=()
+LOG_OFFSET=0
+
+# aria2 只在 --log 指定的文件里记录"某个 URI 失败"（--console-log-level 不输出）：
+#   [ERROR] ... Download aborted. URI=http://host/path
+#   Exception: ... errorCode=1 创建连接失败，原因：连接被拒绝
+# 即使其它源还能继续下载，也把失败过的源提示出来，方便维护服务器。
+scan_aria2_log() {
+    local f="$ARIA2_LOG"
+    [ -n "$f" ] && [ -f "$f" ] || return 0
+    local size out host reason
+    size="$(wc -c < "$f" 2>/dev/null)" || return 0
+    case "$size" in '' | *[!0-9]*) return 0 ;; esac
+    [ "$size" -le "$LOG_OFFSET" ] && return 0
+
+    out="$(
+        tail -c "+$((LOG_OFFSET + 1))" "$f" 2>/dev/null | awk '
+            function hostof(u,   h) {
+                sub(/^[A-Za-z+.-]+:\/\//, "", u)
+                sub(/\/.*$/, "", u)
+                sub(/[ \t].*$/, "", u)
+                return u
+            }
+            /URI=/ {
+                line = $0
+                # 只有错误/警告行才算故障，正常行会带 NOTICE/INFO
+                if (line !~ /\[(ERROR|WARN)\]/ && line !~ /errorCode/) next
+                u = line
+                sub(/.*URI=/, "", u)
+                host = hostof(u)
+                if (host == "") next
+                if (best[host] == "") best[host] = "连接中断"
+            }
+            /Exception:|errorCode=/ {
+                if (host == "") next
+                r = $0
+                sub(/.*errorCode=[0-9]+[ \t]*/, "", r)
+                sub(/^[ \t]+|[ \t]+$/, "", r)
+                sub(/\r$/, "", r)
+                if (r != "") best[host] = r
+            }
+            END { for (h in best) printf "%s\t%s\n", h, best[h] }
+        '
+    )"
+    LOG_OFFSET="$size"
+
+    while IFS=$'\t' read -r host reason; do
+        [ -n "$host" ] || continue
+        [ -n "${MIRROR_REPORTED[$host]:-}" ] && continue
+        MIRROR_REPORTED[$host]="$host"
+        notice "[aptss] 源连接失败: ${host}（${reason:-未知原因}），其它源仍会继续下载"
+    done <<< "$out"
+}
+
+# 某个包长时间没有任何字节增长 → 放弃它（aria2.remove），
+# 交给调用方的 apt 兜底重新下载，避免整批任务卡死。
+check_job_stalls() { # now_s
+    local now_s="$1" i gid bytes since dur
     for i in "${!GIDS[@]}"; do
-        resp="$(rpc "$PORT" "$SECRET" aria2.tellStatus ",\"${GIDS[$i]}\",[\"completedLength\",\"totalLength\",\"downloadSpeed\",\"connections\",\"numServers\",\"status\"]")" || break
-        st="$(json_field "$resp" status)"
-        [ -n "$st" ] || continue
-        STAT[i]="$st"
-        COMP[i]="$(json_field "$resp" completedLength)"; COMP[i]="${COMP[i]:-0}"
-        TASK_TOTAL[i]="$(json_field "$resp" totalLength)"; TASK_TOTAL[i]="${TASK_TOTAL[i]:-0}"
-        SPEED[i]="$(json_field "$resp" downloadSpeed)"; SPEED[i]="${SPEED[i]:-0}"
-        CONNS[i]="$(json_field "$resp" connections)"; CONNS[i]="${CONNS[i]:-0}"
-        SERVERS[i]="$(json_field "$resp" numServers)"; SERVERS[i]="${SERVERS[i]:-0}"
-        case "$st" in
-            complete | error | removed) done_count=$((done_count + 1)) ;;
-            *)
-                if [ "$current" -lt 0 ]; then
-                    current=$i
-                    label="${JOB_OUT[$i]}"
-                    [ -n "$label" ] || label="task$i"
-                    label="${label##*/}"
-                    label="${label%.deb}"
-                    label="${label%%_*}"
-                    current_label="$label"
-                fi
-                ;;
+        gid="${GIDS[$i]}"
+        [ -n "$gid" ] || continue
+        case "${JOB_STATUS[$i]:-}" in
+            complete | error | removed) continue ;;
         esac
+        [ -n "${JOB_STALLED[$i]:-}" ] && continue
+        bytes="${JOB_BYTES[$i]:-0}"
+        if [ "$bytes" != "${JOB_LAST_BYTES[$i]:-}" ]; then
+            JOB_LAST_BYTES[$i]="$bytes"
+            JOB_STALL_SINCE[$i]="$now_s"
+            continue
+        fi
+        since="${JOB_STALL_SINCE[$i]:-$now_s}"
+        JOB_STALL_SINCE[$i]="$since"
+        dur=$((now_s - since))
+        [ "$dur" -ge "$JOB_STALL_TIMEOUT" ] || continue
+        JOB_STALLED[$i]=1
+        rpc '{"jsonrpc":"2.0","id":"aptss","method":"aria2.remove","params":["token:'"$SECRET"'","'"$gid"'"]}' >/dev/null
+        notice "[aptss] $(job_label "$i") 已 ${dur} 秒没有任何下载数据，判定源不可用，跳过该包（由 apt 兜底重试）；源: $(job_mirrors "$i")"
+    done
+}
+
+# 后台探测各源主机是否可达（不阻塞下载）
+while :; do
+    resp="$(rpc "$STATUS_BODY")"
+    if [ -z "$resp" ]; then
+        kill -0 "$RPC_PID" 2>/dev/null || break
+        consecutive_fail=$((consecutive_fail + 1))
+        # 连续 5 秒拿不到状态，认为 aria2c 已失效
+        [ "$consecutive_fail" -ge 25 ] && exit 2
+        sleep "$POLL_INTERVAL"
+        continue
+    fi
+    consecutive_fail=0
+
+    now_s="$(date +%s)"
+
+    # 每次轮询都看看 aria2 日志里有没有"某个源连不上"（下载本身照常进行）
+    scan_aria2_log
+
+    # 一次 awk 解析出汇总值与每个任务的字节数
+    parsed="$(
+        printf '%s' "$resp" | awk '
+            function field(s, k,   p, rest, q) {
+                p = index(s, "\"" k "\":\"")
+                if (p == 0) return ""
+                rest = substr(s, p + length(k) + 4)
+                q = index(rest, "\"")
+                if (q == 0) return rest
+                return substr(rest, 1, q - 1)
+            }
+            { txt = txt $0 }
+            END {
+                n = split(txt, ent, /\],[ \t]*\[/)
+                for (i = 1; i <= n; i++) {
+                    e = ent[i]
+                    st = field(e, "status")
+                    if (st == "") continue
+                    cl = field(e, "completedLength") + 0
+                    tl = field(e, "totalLength") + 0
+                    sp = field(e, "downloadSpeed") + 0
+                    cn = field(e, "connections") + 0
+                    ns = field(e, "numServers") + 0
+                    comp += cl; tot += tl; spd += sp; conn += cn
+                    if (ns > srv) srv = ns
+                    if (st == "complete") done++
+                    else if (st == "active") { act++; if (ns == 0) nosrv++ }
+                    else if (st == "waiting" || st == "paused") wait++
+                    else if (st == "error" || st == "removed") {
+                        fail++
+                        msg = field(e, "errorMessage")
+                        printf "FAIL %d %s\n", i, (msg == "" ? st : msg)
+                    }
+                    printf "JOB %d %s %d %d\n", i, st, cl, sp
+                }
+                printf "AGG %d %d %d %d %d %d %d %d %d %d\n", comp, tot, spd, conn, srv, done, act, wait, fail, nosrv
+            }
+        '
+    )"
+
+    agg_line=""
+    fail_lines=()
+    job_lines=()
+    while IFS= read -r pline; do
+        case "$pline" in
+            AGG\ *) agg_line="${pline#AGG }" ;;
+            FAIL\ *) fail_lines+=("${pline#FAIL }") ;;
+            JOB\ *) job_lines+=("${pline#JOB }") ;;
+        esac
+    done <<< "$parsed"
+
+    if [ -z "$agg_line" ]; then
+        sleep "$POLL_INTERVAL"
+        continue
+    fi
+
+    read -r comp tot speed conns srv done active waiting failed nosrv <<< "$agg_line"
+
+    # 记录每个任务的字节数与状态，用于判断"某个包彻底不动"
+    JOB_BYTES=()
+    JOB_STATUS=()
+    for jl in "${job_lines[@]}"; do
+        read -r ji jst jbytes jspeed <<< "$jl"
+        [ -n "$ji" ] || continue
+        JOB_STATUS[$((ji - 1))]="$jst"
+        JOB_BYTES[$((ji - 1))]="${jbytes:-0}"
+    done
+    check_job_stalls "$now_s"
+
+    # 提交阶段就失败的任务也算作失败，保证最终百分比能到 100
+    for miss in "${GID_MISSING[@]}"; do
+        [ "$miss" = "1" ] && failed=$((failed + 1))
     done
 
-    if [ "$current" -ge 0 ]; then
-        render "$current" 0 "$current_label"
-        last_idx="$current"
-        last_label="$current_label"
+    denom="$TOTAL_SIZE_HINT"
+    [ "$tot" -gt "$denom" ] && denom="$tot"
+    if [ "$denom" -gt 0 ] && [ "$comp" -gt "$denom" ]; then
+        comp="$denom"
     fi
-    [ "$done_count" -ge "$JOB_TOTAL" ] && break
-    sleep 0.2
+
+    # 失败任务逐个提示一次，带上文件名和正在尝试的源，方便维护服务器
+    for fl in "${fail_lines[@]}"; do
+        fidx=$(( ${fl%% *} - 1 ))
+        fmsg="${fl#* }"
+        [ -n "${ERR_REPORTED[$fidx]:-}" ] && continue
+        ERR_REPORTED[$fidx]=1
+        notice "[aptss] 下载失败: $(job_label "$fidx") (源: $(job_mirrors "$fidx")) 错误: ${fmsg:-未知错误}"
+    done
+
+    # 长时间没有速度：多半是源连不上，提示出来（首次触发，之后最多每分钟提示一次）
+    if [ "$active" -gt 0 ] && [ "$speed" -eq 0 ] && [ "$comp" -eq "$LAST_COMP" ]; then
+        now_s="$(date +%s)"
+        [ "$stall_start" -eq 0 ] && stall_start="$now_s"
+        if [ $((now_s - stall_start)) -ge "$STALL_TIMEOUT" ] &&
+           [ $((now_s - stall_last_warn)) -ge 60 ]; then
+            stall_last_warn="$now_s"
+            notice "[aptss] 已连续 $((now_s - stall_start)) 秒没有下载速度，可能有源无法连接；正在尝试的源: ${ALL_MIRRORS:-未知}"
+        fi
+    else
+        stall_start=0
+    fi
+
+    finished=0
+    [ "$done" -ge "$JOB_TOTAL" ] && finished=1
+    [ $((done + failed)) -ge "$JOB_TOTAL" ] && finished=1
+
+    LAST_COMP="$comp"
+    LAST_DENOM="$denom"
+    LAST_DONE="$done"
+    LAST_FAILED="$failed"
+
+    if [ "$JSON_MODE" = "1" ]; then
+        render_json "$comp" "$denom" "$speed" "$conns" "$srv" "$active" "$done" "$failed" "$finished"
+    else
+        render "$comp" "$denom" "$speed" "$conns" "$srv" "$active" "$done" "$failed"
+    fi
+
+    [ "$finished" = "1" ] && break
+    sleep "$POLL_INTERVAL"
 done
 
-failed=0
-for st in "${STAT[@]}"; do
-    case "$st" in complete) ;; *) failed=1 ;; esac
-done
-if [ -z "$last_idx" ] && [ "$JOB_TOTAL" -gt 0 ]; then
-    last_idx=0
-    last_label="${JOB_OUT[0]}"
-    last_label="${last_label##*/}"
-    last_label="${last_label%.deb}"
-    last_label="${last_label%%_*}"
+if [ "$INTERRUPTED" = "1" ]; then
+    exit 130
 fi
-if [ "$failed" = "0" ]; then
-    [ -n "$last_idx" ] && render "$last_idx" 1 "$last_label"
-    [ "$JSON_MODE" = "1" ] || printf '\n\033[?25h' >&2
-    exit 0
+
+# 收尾前把日志里最后一批源失败也提示出来
+scan_aria2_log
+
+# 收尾：再刷一次终态
+if [ "$JSON_MODE" = "1" ]; then
+    render_json "$LAST_COMP" "$LAST_DENOM" 0 0 0 0 "$LAST_DONE" "$LAST_FAILED" 1
+else
+    render "$LAST_COMP" "$LAST_DENOM" 0 0 0 0 "$LAST_DONE" "$LAST_FAILED"
+    [ "$CURSOR_HIDDEN" = "1" ] && printf '\n\033[?25h' >&2
+    CURSOR_HIDDEN=0
 fi
-[ "$JSON_MODE" = "1" ] || printf '\n\033[?25h' >&2
-exit 1
+
+if [ "$LAST_FAILED" -gt 0 ]; then
+    notice "[aptss] 共 ${LAST_FAILED} 个包没能下载完成，涉及源: ${ALL_MIRRORS:-未知}；这些包会由 apt 兜底重新下载"
+    exit 1
+fi
+exit 0
