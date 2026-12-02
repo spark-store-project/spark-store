@@ -273,8 +273,12 @@ _DOWNLOADER='aria2c --no-conf -c -j ${_MAXNUM} -x ${_MAXCONPERSRV} -s ${_SPLITCO
 APTSS_PROGRESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ss-apt-fast-progress"
 
 download_packages() { # download-dir
-    local download_dir="${1:-$PWD}" rc
+    local download_dir="${1:-$PWD}" rc downloader
     if { [ -t 1 ] || [ "${APTSS_PROGRESS_FORMAT:-}" = "json" ]; } && [ -x "$APTSS_PROGRESS" ]; then
+        # _DOWNLOADER 是单引号字符串，里面的 ${_SPLITCON} 等要在本 shell 里先展开，
+        # 否则进度脚本收到的是空值（--max-tries= 之类），aria2c 会启动失败并回退。
+        # shellcheck disable=SC2086
+        downloader="$(eval "printf '%s' \"$_DOWNLOADER\"")"
         # APTF_TOTAL_SIZE 让进度脚本能算出整批任务的整体进度，
         # 否则只能退化成"已获知大小之和"，百分比会来回跳。
         # APTF_DOWNLOADER 把配置里的 aria2 参数（超时、重试、证书等）原样交给
@@ -282,7 +286,7 @@ download_packages() { # download-dir
         APTF_MAXNUM="$_MAXNUM" APTF_MAXCONN="$_MAXCONPERSRV" \
         APTF_SPLIT="$_SPLITCON" APTF_MINSPLIT="$_MINSPLITSZ" \
         APTF_PIECEALGO="$_PIECEALGO" APTF_TOTAL_SIZE="${DOWNLOAD_SIZE:-0}" \
-        APTF_DOWNLOADER="$_DOWNLOADER" \
+        APTF_DOWNLOADER="$downloader" \
             "$APTSS_PROGRESS" "$DLLIST" "$download_dir"
         rc=$?
         [ "$rc" -ne 2 ] && return "$rc"

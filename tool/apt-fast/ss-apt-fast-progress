@@ -44,16 +44,20 @@ parse_downloader_args() {
     local -a tokens=()
     # shellcheck disable=SC2206
     eval "tokens=($raw)" 2>/dev/null || return 0
-    local i=0 t n
+    local i=0 t n next val
     while [ "$i" -lt "${#tokens[@]}" ]; do
         t="${tokens[$i]}"
         n=$((i + 1))
+        next="${tokens[$n]:-}"
         case "$t" in
             aria2c | aria2c.exe) ;;
-            -i | --input-file) i=$((i + 2)); continue ;;
-            -j | --max-concurrent-downloads) i=$((i + 2)); continue ;;
-            -s | --split) i=$((i + 2)); continue ;;
-            -x | --max-connection-per-server) i=$((i + 2)); continue ;;
+            -i | --input-file | -j | --max-concurrent-downloads | -s | --split | -x | --max-connection-per-server)
+                # 这些由本脚本按任务下发；值是数字才吞掉，避免参数错位
+                case "$next" in
+                    '' | -*) i=$((i + 1)); continue ;;
+                    *) i=$((i + 2)); continue ;;
+                esac
+                ;;
             -i* | --input-file=*) ;;
             -j*) ;;
             -s[0-9]* | -x[0-9]*) ;;
@@ -61,15 +65,21 @@ parse_downloader_args() {
             --min-split-size=* | --stream-piece-selector=*) ;;
             -Z | --force-sequential=true) ;;
             -c | --continue) ;;
-            *)
-                ARIA2_GLOBAL_ARGS+=("$t")
-                case "$t" in
-                    --connect-timeout | --timeout | --max-tries | --retry-wait | --lowest-speed-limit | --user-agent | --http-user | --http-passwd)
-                        [ "$n" -lt "${#tokens[@]}" ] && ARIA2_GLOBAL_ARGS+=("${tokens[$n]}")
+            --*=)
+                # 变量未展开时会得到 "--max-tries=" 这类空值，直接丢掉
+                ;;
+            --*)
+                case "$next" in
+                    '' | -*) ARIA2_GLOBAL_ARGS+=("$t") ;;
+                    *)
+                        ARIA2_GLOBAL_ARGS+=("$t" "$next")
                         i=$((i + 2))
                         continue
                         ;;
                 esac
+                ;;
+            *)
+                ARIA2_GLOBAL_ARGS+=("$t")
                 ;;
         esac
         i=$((i + 1))
@@ -322,6 +332,9 @@ start_aria2_rpc() {
         wait "$RPC_PID" 2>/dev/null || true
         RPC_PID=""
     done
+    # 不要让回退悄悄发生：明确提示一次原因，便于排查
+    notice "[aptss] 进度显示初始化失败（aria2 RPC 未就绪），本次回退到 aria2c 原始输出"
+    [ -s "$LOG" ] && notice "[aptss] 原因: $(tail -n 1 "$LOG" 2>/dev/null)"
     return 1
 }
 
