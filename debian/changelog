@@ -1,3 +1,13 @@
+spark-store (5.3.7) UNRELEASED; urgency=medium
+
+  * ssinstall：校验前先把 deb 复制到 /var/lib/ssinstall 下 root 专属目录
+    （磁盘而不是 tmpfs），hash_check 和安装只使用副本，避免校验后原文件被
+    替换（TOCTOU）；不再使用 chattr +i，避免被 kill -9 后文件永久 immutable。
+  * ACE 安装使用 /host/var/lib/ssinstall/... 访问副本；副本在退出时删除，
+    被强杀留下的 .work.* 超过 1 小时后自动清理。
+
+ -- shenmo <shenmo@spark-app.store>  Wed, 09 Dec 2026 22:27:27 +0800
+
 spark-store (5.3.6) UNRELEASED; urgency=medium
 
   * 同步 aptss 5.0.1-3/5.0.1-4 的内置下载实现：进度改为整批任务的整体进度，
