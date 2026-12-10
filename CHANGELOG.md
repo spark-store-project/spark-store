@@ -37,6 +37,14 @@
 
 11. **适配 APM 2.0 的更新检查**：APM 2.0 起不再提供 `amber-pm-debug` 与 apt 环境，旧的 `amber-pm-debug apt download --print-uris` 查询会失败并导致更新中心静默丢弃全部 APM 更新项。现改用原生 `apm download --print-uris`（输出为 `'<url>' <路径> <大小>`，无 SHA512），APM 更新项继续通过 Metalink 先下载、再交由 `apm ssinstall` 校验安装；更新通知脚本同步移除 `amber-pm-debug` 的版本/hold 复核，改由 `apm list --upgradable` 直接给出可更新列表。
 
+12. **修复 Wayland 下卸载应用时 zenity 确认框偶发弹不出来导致卸载失败**：
+    - **根因**：`pkexec` 会清空环境，只保留 `HOME`/`USER`/`PATH`/`LANG`/`DISPLAY`/`XAUTHORITY` 等白名单变量，`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS` 全部丢失。`extras/shell-caller.sh` 在提权后直接以 root 调 zenity，对话框只能作为 XWayland 客户端显示，可能被压在商店的原生 Wayland 窗口后面或拿不到焦点（表现为「弹不出来」）；若调用方没有 UTF-8 locale，zenity 4 还会因为解析不了中文的 `--cancel-label` 直接以 255 退出，对话框根本不出现。
+    - **旧代码把失败当取消**：zenity 在「连不上显示服务器」和「用户点了取消」时都返回 1，旧脚本一律 `echo "操作已取消"; exit 0`，卸载静默失败且商店以为成功。
+    - **现改为**：对话框以调用者身份、在调用者自己的图形会话里运行（由 `PKEXEC_UID` 反查用户，补齐 `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`/`WAYLAND_DISPLAY`/`XAUTHORITY`，缺 UTF-8 locale 时补 `LC_ALL=C.UTF-8`），依次尝试 Wayland → X11 → garma；全部失败时明确报错并以非 0 退出，绝不伪装成取消。用户主动取消改为退出码 3（`describeRemoveExitCode` 显示「已取消卸载」），与真正的失败区分。
+    - **不再重复确认**：`remove-installed` 卸载 Spark 来源应用时前端 `UninstallConfirmModal` 已确认过，主进程现在额外传 `--assume-confirmed`，提权侧不再弹第二个 zenity（该 action 本身 `allow_active=yes`，这个对话框只是防误触的交互保护，不是权限边界）。
+    - 顺带加固：进度条同样在调用者会话里显示、不再把 stderr 丢进 `/dev/null`；`aptss install` 的命令参数改为数组传递，去掉 `eval`；新增 `tests/shell-caller.test.sh`（32 项）与 `remove-result.test.ts` 覆盖上述分支。
+    - **安全加固（提权入口）**：`aptss remove/install` 的包名参数改为白名单校验（拒绝 `-o`/`-c` 等以 `-` 开头的参数）——此前 `pkexec shell-caller.sh aptss remove -o 'DPkg::Pre-Invoke::=…'` 可让任意本地用户借 apt 的 `-o` 注入钩子、以 root 执行任意命令（该 polkit action 免密）。对话框程序只接受 root 拥有且组/其他人不可写的路径，避免「用户已确认」的退出码被替换。降权只作用于「显示确认/进度窗口」的子进程，包管理器本身始终由 root 执行；`apm ssinstall` / `ssinstall` / `force-ssinstall` 等商店实际使用的安装路径完全不经过对话框。极简容器（proot distro）里既没有 `setpriv` 也没有 `sudo` 时退回当前身份弹框，避免连安装/卸载都不可用。
+
 相关提交：`1d9d25d6`、`c75938aa`、`39a358bb`、`51473cac`、`cf0e72ff`、`b0d60737`、`d3705ed4`。
 
 ## [1.1.1](https://github.com/elysia-best/apm-app-store/compare/v1.1.0...v1.1.1) (2026-02-17)

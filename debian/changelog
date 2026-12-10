@@ -1,3 +1,20 @@
+spark-store (5.3.8) UNRELEASED; urgency=medium
+
+  * 修复 Wayland 下卸载 Spark 应用时 zenity 确认框偶发弹不出来导致卸载失败：
+    pkexec 会清掉 WAYLAND_DISPLAY/XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS，旧
+    代码以 root 弹 zenity 只能走 XWayland，可能被商店窗口挡住或抢不到焦点；
+    且 zenity 在「连不上显示服务器」与「用户取消」时同码，旧代码一律当成取消
+    并 exit 0，卸载静默失败。
+  * 对话框改为以调用者身份、在调用者自己的会话里运行（必要时补 UTF-8 locale），
+    依次尝试 Wayland/X11/garma；弹不出来时明确报错退出，用户取消返回 3。
+  * 前端已确认过，卸载 Spark 应用时传 --assume-confirmed，不再重复弹确认框；
+    降权只作用于对话框进程，包管理器仍由 root 执行。
+  * 提权入口加固：aptss remove/install 包名参数白名单（拒绝 -o/-c 等选项注入，
+    此前可借 apt 的 DPkg::Pre-Invoke 以 root 执行任意命令）；对话框程序只接受
+    root 拥有且组/其他人不可写的路径。
+
+ -- shenmo <shenmo@spark-app.store>  Thu, 10 Dec 2026 08:38:00 +0800
+
 spark-store (5.3.7) UNRELEASED; urgency=medium
 
   * ssinstall：校验前先把 deb 复制到 /var/lib/ssinstall 下 root 专属目录

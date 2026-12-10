@@ -10,6 +10,7 @@ import { ChannelPayload } from "../../typedefinition";
 import axios from "axios";
 import { findExecutable, SUPER_USER_COMMAND_CANDIDATES } from "./superuser";
 import { findApmEntriesApplicationsPath } from "./apm-paths";
+import { describeRemoveExitCode } from "./remove-result";
 
 const logger = pino({ name: "install-manager" });
 
@@ -88,6 +89,24 @@ type InstallTask = {
 };
 
 const SHELL_CALLER_PATH = "/opt/spark-store/extras/shell-caller.sh";
+
+// shell-caller.sh 的「调用方已完成确认」标记：前端 UninstallConfirmModal 已经让
+// 用户确认过，提权侧再弹一次 zenity 只会多一次「Wayland 下弹不出来就失败」的机会。
+const SHELL_CALLER_ASSUME_CONFIRMED_FLAG = "--assume-confirmed";
+
+/**
+ * 只有脚本支持时才传标记：混装场景（新版商店 + 旧版 shell-caller）里旧脚本会
+ * 把未知参数原样转给 aptss，apt 会以「Unknown option」失败，比不传更糟。
+ */
+const shellCallerAcceptsAssumeConfirmed = (): boolean => {
+  try {
+    return fs
+      .readFileSync(SHELL_CALLER_PATH, "utf8")
+      .includes(SHELL_CALLER_ASSUME_CONFIRMED_FLAG);
+  } catch {
+    return false;
+  }
+};
 
 // 以下路径配置参考自index.ts并且与其保持一致
 // 其中，SPARK_CONFIG_DIR为配置目录，若此目录下出现ssshell-config-do-not-create-desktop文件
@@ -1147,6 +1166,13 @@ ipcMain.on("remove-installed", async (_event, payload) => {
 
   if (origin === "spark") {
     execParams.push("aptss", "remove", pkgname);
+    // 前端 UninstallConfirmModal 已经让用户确认过一次，这里把「已确认」告诉
+    // shell-caller，避免提权后再弹一次 zenity：那个对话框以 root 身份在
+    // Wayland 会话里只能借 XWayland 显示，可能弹不出来/被商店窗口挡住，而
+    // zenity 连不上显示服务器时又和「用户取消」同码，一旦误判卸载就会静默失败。
+    if (shellCallerAcceptsAssumeConfirmed()) {
+      execParams.push(SHELL_CALLER_ASSUME_CONFIRMED_FLAG);
+    }
   } else {
     execParams.push("apm", "autoremove", "-y", pkgname);
   }
@@ -1208,7 +1234,7 @@ ipcMain.on("remove-installed", async (_event, payload) => {
   });
 
   child.on("close", (code) => {
-    finishRemove(code, code === 0 ? "卸载完成" : `卸载失败，退出码 ${code}`);
+    finishRemove(code, describeRemoveExitCode(code));
   });
 });
 
