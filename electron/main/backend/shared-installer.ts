@@ -7,10 +7,12 @@ import { createWriteStream } from "node:fs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import axios from "axios";
+import { app } from "electron";
 import pino from "pino";
 import { findExecutable, SUPER_USER_COMMAND_CANDIDATES } from "./superuser";
 
 const logger = pino({ name: "shared-installer" });
+const getUserAgent = (): string => `Spark-Store/${app.getVersion()}`;
 
 export const SHELL_CALLER_PATH = "/opt/spark-store/extras/shell-caller.sh";
 
@@ -61,6 +63,7 @@ export const downloadPackage = async ({
   const response = await axios.get(metalinkUrl, {
     baseURL: "https://erotica.spark-app.store",
     responseType: "stream",
+    headers: { "User-Agent": getUserAgent() },
   });
 
   const writer = createWriteStream(metalinkPath);
@@ -100,6 +103,7 @@ export const downloadPackage = async ({
     "--min-split-size=1M",
     "--lowest-speed-limit=1K",
     "--auto-file-renaming=false",
+    `--user-agent=${getUserAgent()}`,
     "-M",
     metalinkPath,
   ];

@@ -2,6 +2,15 @@
 # 初始化常量和全局变量
 readonly SPARK_DOWNLOAD_SERVER_URL="https://d.spark-app.store/"
 readonly SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL="d.spark-app.store"
+
+if [ -z "${APTSS_USER_AGENT:-}" ]; then
+    _aptss_version=""
+    if command -v dpkg-query >/dev/null 2>&1; then
+        _aptss_version="$(dpkg-query -W -f='${Version}' aptss 2>/dev/null || true)"
+    fi
+    APTSS_USER_AGENT="aptss/${_aptss_version:-5.0.1-5}"
+    unset _aptss_version
+fi
 # ACE环境配置 - 修改此数组即可添加或删除支持的环境——记得修改 store-helper 里的 uninstaller check-is-installed 和 ss-launcher
 readonly ACE_ENVIRONMENTS=(
     "bookworm-run:amber-ce-bookworm"
@@ -219,7 +228,7 @@ function ensure_aptss_exist() {
         apt update
         local deb_file="/tmp/spark-store-console-in-container_latest_all.deb"
         
-        if ! wget -O "$deb_file" "https://amber-ce-resource.spark-app.store/store/depends/spark-store-console-in-container_latest_all.deb"; then
+        if ! wget --user-agent="$APTSS_USER_AGENT" -O "$deb_file" "https://amber-ce-resource.spark-app.store/store/depends/spark-store-console-in-container_latest_all.deb"; then
             echo "下载 .deb 安装包失败" >&2
             return 1
         fi

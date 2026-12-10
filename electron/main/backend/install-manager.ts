@@ -1,4 +1,4 @@
-import { ipcMain, WebContents } from "electron";
+import { app, ipcMain, WebContents } from "electron";
 import { spawn, ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
@@ -13,6 +13,7 @@ import { findApmEntriesApplicationsPath } from "./apm-paths";
 import { describeRemoveExitCode } from "./remove-result";
 
 const logger = pino({ name: "install-manager" });
+const getUserAgent = (): string => `Spark-Store/${app.getVersion()}`;
 
 // 包名白名单：仅允许合法包名字符，杜绝命令注入（spawn 用 shell:false 仍须校验）。
 const PKGNAME_PATTERN = /^[a-zA-Z0-9._+-]+$/;
@@ -726,6 +727,7 @@ async function runDownloadPhase(task: InstallTask) {
         response = await axios.get(task.metalinkUrl, {
           baseURL: "https://erotica.spark-app.store",
           responseType: "stream",
+          headers: { "User-Agent": getUserAgent() },
         });
       } catch (err) {
         // Metalink 请求失败（网络/404/超时等）：明确回传渲染端，避免 UI 停在"正在获取"后突兀退出
@@ -773,6 +775,7 @@ async function runDownloadPhase(task: InstallTask) {
         "--min-split-size=1M",
         "--lowest-speed-limit=1K",
         "--auto-file-renaming=false",
+        `--user-agent=${getUserAgent()}`,
         "-M",
         metalinkPath,
       ];
