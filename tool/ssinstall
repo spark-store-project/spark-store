@@ -3,14 +3,14 @@
 readonly SPARK_DOWNLOAD_SERVER_URL="https://d.spark-app.store/"
 readonly SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL="d.spark-app.store"
 
-if [ -z "${APTSS_USER_AGENT:-}" ]; then
-    _aptss_version=""
-    if command -v dpkg-query >/dev/null 2>&1; then
-        _aptss_version="$(dpkg-query -W -f='${Version}' aptss 2>/dev/null || true)"
-    fi
-    APTSS_USER_AGENT="aptss/${_aptss_version:-5.0.1-5}"
-    unset _aptss_version
+_aptss_ua_lib="${BASH_SOURCE[0]%/*}/bashimport/aptss-ua.sh"
+if [ -r "$_aptss_ua_lib" ]; then
+    . "$_aptss_ua_lib"
+    APTSS_USER_AGENT="$(aptss_user_agent "${BASH_SOURCE[0]}")"
+else
+    APTSS_USER_AGENT="${APTSS_USER_AGENT:-aptss/unknown}"
 fi
+unset _aptss_ua_lib
 # ACE环境配置 - 修改此数组即可添加或删除支持的环境——记得修改 store-helper 里的 uninstaller check-is-installed 和 ss-launcher
 readonly ACE_ENVIRONMENTS=(
     "bookworm-run:amber-ce-bookworm"

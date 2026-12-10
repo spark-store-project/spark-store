@@ -21,15 +21,15 @@ shopt -s nullglob
 
 THREADS=$(nproc 2>/dev/null || echo 4)
 
-# aptss 的项目级 UA；由 aptss 主脚本导出，直接运行时回退到包版本。
-if [ -z "${APTSS_USER_AGENT:-}" ]; then
-  _aptss_version=""
-  if command -v dpkg-query >/dev/null 2>&1; then
-    _aptss_version="$(dpkg-query -W -f='${Version}' aptss 2>/dev/null || true)"
-  fi
-  APTSS_USER_AGENT="aptss/${_aptss_version:-5.0.1-5}"
-  unset _aptss_version
+# aptss 的项目级 UA；优先用 aptss 主脚本导出的值，直接运行时按所属包取版本。
+_aptss_ua_lib="${BASH_SOURCE[0]%/*}/../bashimport/aptss-ua.sh"
+if [ -r "$_aptss_ua_lib" ]; then
+  . "$_aptss_ua_lib"
+  APTSS_USER_AGENT="$(aptss_user_agent "${BASH_SOURCE[0]}")"
+else
+  APTSS_USER_AGENT="${APTSS_USER_AGENT:-aptss/unknown}"
 fi
+unset _aptss_ua_lib
 
 # 给下载命令补 --user-agent；配置里已经显式指定 UA 时保持原样。
 aptss_downloader_with_ua() {
