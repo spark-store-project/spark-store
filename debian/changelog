@@ -1,3 +1,20 @@
+spark-store (5.3.9) UNRELEASED; urgency=medium
+
+  * 同步 aptss 5.0.1-5 的内置下载实现：
+    - 修复批量更新时「包都下载完了，进度一直停着不动」：完成判定改为每个 GID
+      都要求有终态，被 aria2.remove 或查不到的 GID 不再让 done+failed 永远
+      凑不满任务总数（旧实现只能手动 kill）；
+    - 看门狗只判定正在下载（active）的任务，排队中的包不再被当作「没有下载
+      数据」成批误杀；
+    - 修正 aria2 multicall 响应里混入 {"code":..} 错误对象时的解析错位；
+    - 超时/重试继续沿用 apt-fast.conf 中 _DOWNLOADER 的配置，-m0（无限重试）
+      按 3 次重试估算单包看门狗阈值。
+  * 修复下载 UA：配置里写死的 --user-agent=aptss/4.x 一律按脚本所属包覆盖，
+    由 spark-store 安装时上报 Spark-Store/<版本>，由 aptss 包安装时上报
+    aptss/<版本>；UA 解析增加「按已安装包回退」，容器/源码直跑不再输出 unknown。
+
+ -- shenmo <shenmo@spark-app.store>  Sat, 12 Dec 2026 18:40:00 +0800
+
 spark-store (5.3.8) UNRELEASED; urgency=medium
 
   * 修复 Wayland 下卸载 Spark 应用时 zenity 确认框偶发弹不出来导致卸载失败：

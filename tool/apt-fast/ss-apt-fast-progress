@@ -109,7 +109,7 @@ parse_downloader_args
 
 # 超时相关参数全部沿用配置：配置里 --timeout 是"多久没有数据就断开"，
 # --max-tries 是重试次数。两者都到位后，源挂掉时 aria2 会自己判死，
-# 我们再兜一层 watchdog，避免任何情况下的无限等待。
+# 我们再兜一层"每包"watchdog，避免单个包把整批任务拖死。
 DL_TIMEOUT="$(downloader_arg_value --timeout 40)"
 DL_CONNECT_TIMEOUT="$(downloader_arg_value --connect-timeout 30)"
 DL_MAX_TRIES="$(downloader_arg_value --max-tries 1)"
@@ -118,10 +118,15 @@ case "$DL_CONNECT_TIMEOUT" in '' | *[!0-9]*) DL_CONNECT_TIMEOUT=30 ;; esac
 case "$DL_MAX_TRIES" in '' | *[!0-9]*) DL_MAX_TRIES=1 ;; esac
 [ "$DL_TIMEOUT" -ge 5 ] || DL_TIMEOUT=40
 [ "$DL_CONNECT_TIMEOUT" -ge 5 ] || DL_CONNECT_TIMEOUT=30
+# -m0 表示无限重试，aria2 自己永远不会放弃。看门狗阈值按 3 次重试估算，
+# 否则算出来的是"无限等待"。只影响"多久没有任何数据"的判定，不影响正常慢速下载。
+case "$DL_MAX_TRIES" in 0) DL_MAX_TRIES_EST=3 ;; *) DL_MAX_TRIES_EST="$DL_MAX_TRIES" ;; esac
 # 单个包"无任何字节增长"多久就放弃：给 aria2 留出按配置重试的时间，再多等 10 秒
-JOB_STALL_TIMEOUT=$((DL_TIMEOUT * (DL_MAX_TRIES + 1) + 10))
+JOB_STALL_TIMEOUT=$((DL_TIMEOUT * (DL_MAX_TRIES_EST + 1) + 10))
 # 整体无速度提示的阈值沿用同一份配置
 STALL_TIMEOUT="${APTF_STALL_TIMEOUT:-$DL_TIMEOUT}"
+# 状态响应里查不到某个 GID 时，连续多少轮才确认它已经不存在
+GONE_LIMIT=3
 
 case "${MAXNUM}" in '' | *[!0-9]*) MAXNUM=5 ;; esac
 case "${MAXCONN}" in '' | *[!0-9]*) MAXCONN=10 ;; esac
@@ -419,6 +424,13 @@ for i in "${!GIDS[@]}"; do
 done
 STATUS_BODY+=']]}'
 
+# STATUS_BODY 只提交非空 GID，所以状态响应里的第 n 个条目对应第 STATUS_JOB[n-1] 个任务。
+# 不建这个映射的话，只要有一个包在提交阶段就失败，后面所有任务的 status/字节数都会错位一格。
+declare -a STATUS_JOB=()
+for i in "${!GIDS[@]}"; do
+    [ -n "${GIDS[$i]}" ] && STATUS_JOB+=("$i")
+done
+
 case "${LANGUAGE:-${LANG:-}}" in
     zh*) TOTAL_LABEL="总进度"; DONE_LABEL="完成"; ACTIVE_LABEL="下载中"; FAIL_LABEL="失败" ;;
     *) TOTAL_LABEL="total"; DONE_LABEL="done"; ACTIVE_LABEL="dl"; FAIL_LABEL="failed" ;;
@@ -543,6 +555,10 @@ declare -A JOB_STALL_SINCE=()
 declare -A JOB_STALLED=()
 declare -A JOB_BYTES=()
 declare -A JOB_STATUS=()
+# 每个任务的终态：1=已下载完成，2=失败（含被看门狗放弃、GID 已不存在）。
+# 完成判定只认这张表，避免"某个 GID 不再出现在状态响应里"导致计数永远到不了总数。
+declare -A JOB_TERM=()
+declare -A JOB_GONE_N=()
 LOG_OFFSET=0
 
 # aria2 只在 --log 指定的文件里记录"某个 URI 失败"（--console-log-level 不输出）：
@@ -597,15 +613,18 @@ scan_aria2_log() {
 }
 
 # 某个包长时间没有任何字节增长 → 放弃它（aria2.remove），
-# 交给调用方的 apt 兜底重新下载，避免整批任务卡死。
+# 交给调用方的 apt 兜底重新下载，避免单个包把整批任务拖死。
+#
+# 只判定 active（真正在下载）的任务：waiting/paused 是还在排队、还没开始的包，
+# 字节数本来就是 0，早期版本把它们当"没有下载数据"成批 remove，批量更新时
+# 排队中的包会被误杀。
 check_job_stalls() { # now_s
     local now_s="$1" i gid bytes since dur
     for i in "${!GIDS[@]}"; do
         gid="${GIDS[$i]}"
         [ -n "$gid" ] || continue
-        case "${JOB_STATUS[$i]:-}" in
-            complete | error | removed) continue ;;
-        esac
+        [ "${JOB_STATUS[$i]:-}" = "active" ] || continue
+        [ -n "${JOB_TERM[$i]:-}" ] && continue
         [ -n "${JOB_STALLED[$i]:-}" ] && continue
         bytes="${JOB_BYTES[$i]:-0}"
         if [ "$bytes" != "${JOB_LAST_BYTES[$i]:-}" ]; then
@@ -618,6 +637,7 @@ check_job_stalls() { # now_s
         dur=$((now_s - since))
         [ "$dur" -ge "$JOB_STALL_TIMEOUT" ] || continue
         JOB_STALLED[$i]=1
+        JOB_TERM[$i]=2
         rpc '{"jsonrpc":"2.0","id":"aptss","method":"aria2.remove","params":["token:'"$SECRET"'","'"$gid"'"]}' >/dev/null
         notice "[aptss] $(job_label "$i") 已 ${dur} 秒没有任何下载数据，判定源不可用，跳过该包（由 apt 兜底重试）；源: $(job_mirrors "$i")"
     done
@@ -654,11 +674,16 @@ while :; do
             }
             { txt = txt $0 }
             END {
-                n = split(txt, ent, /\],[ \t]*\[/)
+                # multicall 的每个元素要么是 [{...}]（成功），要么是 {"code":..}（比如 GID 已经不存在）。
+                # 只按 "],[" 切分的话，错误元素会和相邻元素粘成一段，状态与下标全错位；
+                # 这里把四种相邻组合都当作分隔符，保证"第 n 段 == 第 n 个任务"。
+                n = split(txt, ent, /\][ \t]*,[ \t]*\[|\][ \t]*,[ \t]*\{|\}[ \t]*,[ \t]*\[|\}[ \t]*,[ \t]*\{/)
                 for (i = 1; i <= n; i++) {
                     e = ent[i]
                     st = field(e, "status")
-                    if (st == "") continue
+                    # 条目没有 status 说明这个 GID 已经查不到了（被 remove / 被丢弃）。
+                    # 必须报出来，否则 done+failed 永远凑不满总数，进度脚本会一直等下去。
+                    if (st == "") { printf "GONE %d\n", i; continue }
                     cl = field(e, "completedLength") + 0
                     tl = field(e, "totalLength") + 0
                     sp = field(e, "downloadSpeed") + 0
@@ -684,11 +709,13 @@ while :; do
     agg_line=""
     fail_lines=()
     job_lines=()
+    gone_lines=()
     while IFS= read -r pline; do
         case "$pline" in
             AGG\ *) agg_line="${pline#AGG }" ;;
             FAIL\ *) fail_lines+=("${pline#FAIL }") ;;
             JOB\ *) job_lines+=("${pline#JOB }") ;;
+            GONE\ *) gone_lines+=("${pline#GONE }") ;;
         esac
     done <<< "$parsed"
 
@@ -705,11 +732,36 @@ while :; do
     for jl in "${job_lines[@]}"; do
         read -r ji jst jbytes jspeed <<< "$jl"
         [ -n "$ji" ] || continue
-        JOB_STATUS[$((ji - 1))]="$jst"
-        JOB_BYTES[$((ji - 1))]="${jbytes:-0}"
+        idx="${STATUS_JOB[$((ji - 1))]:-}"
+        [ -n "$idx" ] || continue
+        JOB_STATUS[$idx]="$jst"
+        JOB_BYTES[$idx]="${jbytes:-0}"
+        case "$jst" in
+            complete) JOB_TERM[$idx]=1 ;;
+            error | removed) JOB_TERM[$idx]=2 ;;
+        esac
+    done
+    # 连续若干轮都查不到这个 GID，说明它已经不存在了，按失败处理，不能再等
+    for gl in "${gone_lines[@]}"; do
+        [ -n "$gl" ] || continue
+        idx="${STATUS_JOB[$((gl - 1))]:-}"
+        [ -n "$idx" ] || continue
+        JOB_GONE_N[$idx]=$(( ${JOB_GONE_N[$idx]:-0} + 1 ))
+        if [ "${JOB_GONE_N[$idx]}" -ge "$GONE_LIMIT" ]; then
+            JOB_TERM[$idx]=2
+        fi
     done
     check_job_stalls "$now_s"
 
+    # 以终态表为准重新统计，保证 done+failed 一定能收敛到任务总数
+    done=0
+    failed=0
+    for i in "${!JOB_TERM[@]}"; do
+        case "${JOB_TERM[$i]}" in
+            1) done=$((done + 1)) ;;
+            2) failed=$((failed + 1)) ;;
+        esac
+    done
     # 提交阶段就失败的任务也算作失败，保证最终百分比能到 100
     for miss in "${GID_MISSING[@]}"; do
         [ "$miss" = "1" ] && failed=$((failed + 1))
@@ -723,8 +775,9 @@ while :; do
 
     # 失败任务逐个提示一次，带上文件名和正在尝试的源，方便维护服务器
     for fl in "${fail_lines[@]}"; do
-        fidx=$(( ${fl%% *} - 1 ))
+        fidx="${STATUS_JOB[$(( ${fl%% *} - 1 ))]:-}"
         fmsg="${fl#* }"
+        [ -n "$fidx" ] || continue
         [ -n "${ERR_REPORTED[$fidx]:-}" ] && continue
         ERR_REPORTED[$fidx]=1
         notice "[aptss] 下载失败: $(job_label "$fidx") (源: $(job_mirrors "$fidx")) 错误: ${fmsg:-未知错误}"
@@ -743,8 +796,10 @@ while :; do
         stall_start=0
     fi
 
+    # 每个任务都拿到终态（完成或失败）才算整批结束。
+    # 只数"有 status 的任务"是不够的：被 remove 或已经查不到的 GID 会让计数永远差几个，
+    # 结果是下载其实早就完了，aptss 却一直卡在这里等。
     finished=0
-    [ "$done" -ge "$JOB_TOTAL" ] && finished=1
     [ $((done + failed)) -ge "$JOB_TOTAL" ] && finished=1
 
     LAST_COMP="$comp"

@@ -31,12 +31,19 @@ else
 fi
 unset _aptss_ua_lib
 
-# 给下载命令补 --user-agent；配置里已经显式指定 UA 时保持原样。
+# 给下载命令补 --user-agent。
+# 配置文件里写死的 UA（历史上是 aptss/4.x）一律视为过时值覆盖掉：
+# 内置到 spark-store 时真正的 UA 是 Spark-Store/<版本>，只有由 aptss 包安装时才是
+# aptss/<版本>，靠配置无法表达，必须由脚本自己算。
 aptss_downloader_with_ua() {
-  local cmd="$1"
+  local cmd="$1" ua
+  ua="$(aptss_user_agent "${BASH_SOURCE[0]}")"
+  cmd="$(printf '%s' "$cmd" \
+    | sed -e "s|--user-agent=[^ ]*|--user-agent=${ua}|g" \
+          -e "s|--user-agent[[:space:]][[:space:]]*[^ ][^ ]*|--user-agent=${ua}|g")"
   case " $cmd " in
-    *" --user-agent="* | *" --user-agent "*) printf '%s' "$cmd" ;;
-    *) printf '%s --user-agent=%q' "$cmd" "$APTSS_USER_AGENT" ;;
+    *" --user-agent=${ua} "*) printf '%s' "$cmd" ;;
+    *) printf '%s --user-agent=%q' "$cmd" "$ua" ;;
   esac
 }
 
