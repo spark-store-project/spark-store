@@ -3,6 +3,21 @@
 source /opt/durapps/spark-store/bin/bashimport/transhell.amber
 load_transhell_debug
 
+_spark_apm_compat_load() {
+    local lib="${SPARK_APM_COMPAT_LIB:-}" dir
+    [ -n "$lib" ] && [ -r "$lib" ] && { . "$lib"; return 0; }
+    dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    for lib in \
+        "/opt/durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../bashimport/spark-apm-compat.sh" \
+        "$dir/../../durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../tool/bashimport/spark-apm-compat.sh"; do
+        [ -r "$lib" ] && { . "$lib"; return 0; }
+    done
+    return 1
+}
+_spark_apm_compat_load || true
+
 #############################################################
 
 function has-command() {
@@ -91,27 +106,8 @@ function load-ignored-apps() {
 }
 
 function get-apm-upgradable-list() {
-    local output
-    output=$(env LANGUAGE=en_US apm list --upgradable 2>/dev/null | awk 'NR>1')
-
-    local ifs_old="$IFS"
-    IFS=$'\n'
-
-    local line
-    for line in $output; do
-        local pkg_name
-        local pkg_new_ver
-        local pkg_cur_ver
-        pkg_name=$(echo "$line" | awk -F '/' '{print $1}')
-        pkg_new_ver=$(echo "$line" | awk '{print $2}')
-        pkg_cur_ver=$(printf '%s\n' "$line" | sed -n 's/.*\[\(upgradable from\|from\):[[:space:]]*\([^]]*\)\].*/\2/p')
-
-        if [ -n "$pkg_name" ] && [ -n "$pkg_new_ver" ] && [ -n "$pkg_cur_ver" ]; then
-            echo "${pkg_name} ${pkg_new_ver} ${pkg_cur_ver}"
-        fi
-    done
-
-    IFS="$ifs_old"
+    command -v apm >/dev/null 2>&1 || return 0
+    spark_apm_upgradable_tsv
 }
 
 # 检测网络链接畅通
@@ -251,8 +247,9 @@ if [ "$has_apm" -eq 1 ]; then
         IFS_OLD="$IFS"
         IFS=$'\n'
 
-        # APM 2.0 起为原生包管理：amber-pm-debug 已移除，
-        # `apm list --upgradable` 本身已过滤 hold 与同版本项，无需再用 dpkg 复核。
+        # APM 2.0 起为原生包管理：amber-pm-debug 已移除；
+        # 优先用 `apm cli list --upgradable`，旧 APM 降级到文本输出，
+        # 两者都已过滤 hold 与同版本项，无需再用 dpkg 复核。
         for line in $PKG_LIST; do
             PKG_NAME=$(echo "$line" | awk -F ' ' '{print $1}')
             PKG_NEW_VER=$(echo "$line" | awk -F ' ' '{print $2}')

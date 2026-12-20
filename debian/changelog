@@ -1,3 +1,17 @@
+spark-store (5.4.0) UNRELEASED; urgency=medium
+
+  * 适配 APM 新的机器接口 `apm cli`：
+    - 更新中心、已安装应用列表、图标解析优先使用
+      `apm cli list/show/entries` 的 JSON 输出；旧版 APM 没有该接口或命令
+      执行失败时，自动降级回原来的文本解析和目录扫描；
+    - 新增 shell 兼容层 `tool/bashimport/spark-apm-compat.sh`，迁移
+      list-apm-apps、check-is-installed、卸载器、更新通知和 APM 启动器；
+    - TypeScript 侧增加 `apm cli list` JSON 解析，并保留原有解析函数作为回退。
+  * 配合 APM 将 icon/desktop/mime/schema 缓存刷新与失效链接清理改为后台
+    延迟执行，安装/卸载事务不再等待这些派生缓存。
+
+ -- shenmo <shenmo@spark-app.store>  Sun, 20 Dec 2026 12:50:00 +0800
+
 spark-store (5.3.9) UNRELEASED; urgency=medium
 
   * 同步 aptss 5.0.1-5 的内置下载实现：

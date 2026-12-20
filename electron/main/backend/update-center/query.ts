@@ -292,6 +292,73 @@ export const parseApmUpgradableOutput = (
   return result;
 };
 
+export interface ApmCliPackage {
+  name: string;
+  repository?: string | null;
+  candidate_version?: string | null;
+  installed_version?: string | null;
+  architecture?: string | null;
+  installed?: boolean;
+  automatic?: boolean;
+  held?: boolean;
+  upgradable?: boolean;
+  local?: boolean;
+}
+
+export const parseApmCliListOutput = (
+  output: string,
+): ApmCliPackage[] | null => {
+  try {
+    const parsed = JSON.parse(output) as {
+      schema?: unknown;
+      packages?: unknown;
+    };
+    if (parsed?.schema !== 1 || !Array.isArray(parsed.packages)) {
+      return null;
+    }
+    return parsed.packages.filter((item): item is ApmCliPackage => {
+      return (
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).name === "string"
+      );
+    });
+  } catch {
+    return null;
+  }
+};
+
+export const parseApmCliUpgradableOutput = (
+  output: string,
+): UpdateCenterItem[] | null => {
+  const packages = parseApmCliListOutput(output);
+  if (!packages) {
+    return null;
+  }
+  const items: UpdateCenterItem[] = [];
+  for (const pkg of packages) {
+    if (
+      typeof pkg.installed_version !== "string" ||
+      typeof pkg.candidate_version !== "string" ||
+      !pkg.installed_version ||
+      !pkg.candidate_version
+    ) {
+      continue;
+    }
+    if (pkg.upgradable === false) {
+      continue;
+    }
+    items.push({
+      pkgname: pkg.name,
+      source: "apm",
+      currentVersion: pkg.installed_version,
+      nextVersion: pkg.candidate_version,
+      arch: pkg.architecture ?? "",
+    });
+  }
+  return items;
+};
+
 export const parsePrintUrisOutput = (
   output: string,
 ): Pick<
@@ -323,9 +390,9 @@ export const parsePrintUrisOutput = (
   };
 };
 
-export const buildInstalledSourceMap = (
+const buildInstalledSourceMapFromApmNames = (
   dpkgQueryOutput: string,
-  apmInstalledOutput: string,
+  apmPackageNames: Iterable<string>,
 ): Map<string, InstalledSourceState> => {
   const installedSources = new Map<string, InstalledSourceState>();
 
@@ -343,6 +410,21 @@ export const buildInstalledSourceMap = (
     getInstalledState(installedSources, pkgname).aptss = true;
   }
 
+  for (const pkgname of apmPackageNames) {
+    if (!pkgname) {
+      continue;
+    }
+    getInstalledState(installedSources, pkgname).apm = true;
+  }
+
+  return installedSources;
+};
+
+export const buildInstalledSourceMap = (
+  dpkgQueryOutput: string,
+  apmInstalledOutput: string,
+): Map<string, InstalledSourceState> => {
+  const apmNames: string[] = [];
   for (const line of apmInstalledOutput.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("Listing")) {
@@ -358,10 +440,24 @@ export const buildInstalledSourceMap = (
       continue;
     }
 
-    getInstalledState(installedSources, pkgname).apm = true;
+    apmNames.push(pkgname);
   }
 
-  return installedSources;
+  return buildInstalledSourceMapFromApmNames(dpkgQueryOutput, apmNames);
+};
+
+export const buildInstalledSourceMapFromApmCli = (
+  dpkgQueryOutput: string,
+  apmCliInstalledOutput: string,
+): Map<string, InstalledSourceState> | null => {
+  const packages = parseApmCliListOutput(apmCliInstalledOutput);
+  if (!packages) {
+    return null;
+  }
+  const apmNames = packages
+    .filter((pkg) => pkg.installed === true)
+    .map((pkg) => pkg.name);
+  return buildInstalledSourceMapFromApmNames(dpkgQueryOutput, apmNames);
 };
 
 export const mergeUpdateSources = (

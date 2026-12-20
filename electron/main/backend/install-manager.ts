@@ -1241,6 +1241,241 @@ ipcMain.on("remove-installed", async (_event, payload) => {
   });
 });
 
+interface InstalledApmApp {
+  pkgname: string;
+  name: string;
+  version: string;
+  arch: string;
+  flags: string;
+  origin: "apm";
+  icon?: string;
+  isDependency: boolean;
+}
+
+type ApmCliListPackage = {
+  name?: unknown;
+  installed_version?: unknown;
+  architecture?: unknown;
+  installed?: unknown;
+  automatic?: unknown;
+  local?: unknown;
+};
+
+interface ApmCliEntriesApplication {
+  name?: unknown;
+  icon?: unknown;
+  no_display?: unknown;
+  hidden?: unknown;
+}
+
+interface ApmCliEntriesInfo {
+  applications: ApmCliEntriesApplication[];
+  applicationsDir: boolean;
+}
+
+const parseApmCliInstalledPackages = (
+  stdout: string,
+): ApmCliListPackage[] | null => {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      schema?: unknown;
+      packages?: unknown;
+    };
+    if (parsed?.schema !== 1 || !Array.isArray(parsed.packages)) {
+      return null;
+    }
+    return parsed.packages.filter((item): item is ApmCliListPackage => {
+      return (
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).name === "string"
+      );
+    });
+  } catch {
+    return null;
+  }
+};
+
+const parseApmCliEntriesPackages = (
+  stdout: string,
+): Map<string, ApmCliEntriesInfo> | null => {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      schema?: unknown;
+      packages?: unknown;
+    };
+    if (parsed?.schema !== 1 || !Array.isArray(parsed.packages)) {
+      return null;
+    }
+    const result = new Map<string, ApmCliEntriesInfo>();
+    for (const item of parsed.packages) {
+      if (typeof item !== "object" || item === null) {
+        continue;
+      }
+      const record = item as Record<string, unknown>;
+      if (typeof record.package !== "string") {
+        continue;
+      }
+      const applications = Array.isArray(record.applications)
+        ? record.applications.filter(
+            (app): app is ApmCliEntriesApplication =>
+              typeof app === "object" && app !== null,
+          )
+        : [];
+      result.set(record.package, {
+        applications,
+        applicationsDir: record.applications_dir === true,
+      });
+    }
+    return result;
+  } catch {
+    return null;
+  }
+};
+
+const readApmDesktopMetadataFromFs = (
+  pkgname: string,
+): { appName: string; icon: string; hasEntries: boolean } => {
+  let appName = pkgname;
+  let icon = "";
+  const entriesPath = findApmEntriesApplicationsPath(pkgname);
+  const hasEntries = entriesPath !== null;
+
+  if (entriesPath) {
+    try {
+      const desktopFiles = fs.readdirSync(entriesPath);
+      logger.debug(
+        `Found desktop files for ${pkgname}: ${desktopFiles.join(", ")}`,
+      );
+      for (const file of desktopFiles) {
+        if (file.endsWith(".desktop")) {
+          const desktopPath = path.join(entriesPath, file);
+          logger.debug(`Reading desktop file: ${desktopPath}`);
+          const content = fs.readFileSync(desktopPath, "utf-8");
+          const nameMatch = content.match(/^Name=(.+)$/m);
+          const iconMatch = content.match(/^Icon=(.+)$/m);
+          if (nameMatch) appName = nameMatch[1].trim();
+          if (iconMatch) icon = iconMatch[1].trim();
+          logger.debug(
+            `Parsed desktop file for ${pkgname}: name=${appName}, icon=${icon}`,
+          );
+          break;
+        }
+      }
+    } catch (e) {
+      logger.warn(`Failed to read desktop file for ${pkgname}: ${e}`);
+    }
+  } else {
+    logger.debug(`No entries path for ${pkgname}`);
+  }
+
+  return { appName, icon, hasEntries };
+};
+
+const sortInstalledApmApps = <
+  T extends { pkgname: string; isDependency: boolean },
+>(
+  apps: T[],
+): void => {
+  apps.sort((a, b) => {
+    const getOrder = (app: { pkgname: string; isDependency: boolean }) => {
+      if (app.isDependency) return 2;
+      if (app.pkgname.startsWith("amber-pm")) return 1;
+      return 0;
+    };
+
+    const aOrder = getOrder(a);
+    const bOrder = getOrder(b);
+
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    return a.pkgname.localeCompare(b.pkgname);
+  });
+};
+
+const listInstalledApmViaCli = async (): Promise<InstalledApmApp[] | null> => {
+  try {
+    const listResult = await runCommandCapture("apm", [
+      "cli",
+      "list",
+      "--installed",
+    ]);
+    if (listResult.code !== 0) {
+      return null;
+    }
+    const packages = parseApmCliInstalledPackages(listResult.stdout);
+    if (!packages) {
+      return null;
+    }
+    const installed = packages.filter(
+      (pkg) => pkg.installed === true && typeof pkg.name === "string",
+    );
+
+    let entriesMap = new Map<string, ApmCliEntriesInfo>();
+    if (installed.length > 0) {
+      try {
+        const entriesResult = await runCommandCapture("apm", [
+          "cli",
+          "entries",
+          ...installed.map((pkg) => pkg.name as string),
+        ]);
+        if (entriesResult.code === 0) {
+          const parsed = parseApmCliEntriesPackages(entriesResult.stdout);
+          if (parsed) {
+            entriesMap = parsed;
+          }
+        }
+      } catch {
+        // entries 查询失败时逐个回退旧目录扫描，不影响列表本身。
+      }
+    }
+
+    return installed.map((pkg) => {
+      const pkgname = pkg.name as string;
+      let appName = pkgname;
+      let icon = "";
+      let hasEntries = false;
+      const info = entriesMap.get(pkgname);
+      if (info) {
+        hasEntries = info.applicationsDir;
+        const application =
+          info.applications.find(
+            (app) => app.no_display !== true && app.hidden !== true,
+          ) ?? info.applications[0];
+        if (typeof application?.name === "string" && application.name.trim()) {
+          appName = application.name.trim();
+        }
+        if (typeof application?.icon === "string" && application.icon.trim()) {
+          icon = application.icon.trim();
+        }
+      } else {
+        const metadata = readApmDesktopMetadataFromFs(pkgname);
+        appName = metadata.appName;
+        icon = metadata.icon;
+        hasEntries = metadata.hasEntries;
+      }
+      const flags =
+        "installed" +
+        (pkg.automatic === true ? ",automatic" : "") +
+        (pkg.local === true ? ",local" : "");
+      return {
+        pkgname,
+        name: appName,
+        version:
+          typeof pkg.installed_version === "string"
+            ? pkg.installed_version
+            : "",
+        arch: typeof pkg.architecture === "string" ? pkg.architecture : "",
+        flags,
+        origin: "apm" as const,
+        icon: icon || undefined,
+        isDependency: !hasEntries,
+      };
+    });
+  } catch {
+    return null;
+  }
+};
+
 ipcMain.handle(
   "list-installed",
   async (
@@ -1378,6 +1613,16 @@ ipcMain.handle(
         return { success: true, apps: installedApps };
       }
 
+      // 优先使用 `apm cli list` 的机器接口；旧版 APM 无法执行时降级到
+      // 旧的 `apm list --installed` 文本解析。
+      const cliApps = await listInstalledApmViaCli();
+      if (cliApps) {
+        installedApps.push(...cliApps);
+        sortInstalledApmApps(installedApps);
+        logger.info(`Found ${installedApps.length} installed APM apps (cli)`);
+        return { success: true, apps: installedApps };
+      }
+
       // 使用 apm list --installed 获取所有已安装应用
       const { code, stdout } = await runCommandCapture("apm", [
         "list",
@@ -1423,39 +1668,8 @@ ipcMain.handle(
         const [, pkgname, version, arch, flags] = match;
 
         // 从桌面文件获取应用名称和图标
-        let appName = pkgname;
-        let icon = "";
-        // 新布局 /var/lib/apm/<pkg> 优先，旧 ACE 布局兜底
-        const entriesPath = findApmEntriesApplicationsPath(pkgname);
-        const hasEntries = entriesPath !== null;
-
-        if (entriesPath) {
-          try {
-            const desktopFiles = fs.readdirSync(entriesPath);
-            logger.debug(
-              `Found desktop files for ${pkgname}: ${desktopFiles.join(", ")}`,
-            );
-            for (const file of desktopFiles) {
-              if (file.endsWith(".desktop")) {
-                const desktopPath = path.join(entriesPath, file);
-                logger.debug(`Reading desktop file: ${desktopPath}`);
-                const content = fs.readFileSync(desktopPath, "utf-8");
-                const nameMatch = content.match(/^Name=(.+)$/m);
-                const iconMatch = content.match(/^Icon=(.+)$/m);
-                if (nameMatch) appName = nameMatch[1].trim();
-                if (iconMatch) icon = iconMatch[1].trim();
-                logger.debug(
-                  `Parsed desktop file for ${pkgname}: name=${appName}, icon=${icon}`,
-                );
-                break;
-              }
-            }
-          } catch (e) {
-            logger.warn(`Failed to read desktop file for ${pkgname}: ${e}`);
-          }
-        } else {
-          logger.debug(`No entries path for ${pkgname}`);
-        }
+        const { appName, icon, hasEntries } =
+          readApmDesktopMetadataFromFs(pkgname);
 
         installedApps.push({
           pkgname,
@@ -1469,19 +1683,7 @@ ipcMain.handle(
         });
       }
 
-      installedApps.sort((a, b) => {
-        const getOrder = (app: { pkgname: string; isDependency: boolean }) => {
-          if (app.isDependency) return 2;
-          if (app.pkgname.startsWith("amber-pm")) return 1;
-          return 0;
-        };
-
-        const aOrder = getOrder(a);
-        const bOrder = getOrder(b);
-
-        if (aOrder !== bOrder) return aOrder - bOrder;
-        return a.pkgname.localeCompare(b.pkgname);
-      });
+      sortInstalledApmApps(installedApps);
 
       logger.info(`Found ${installedApps.length} installed APM apps`);
       return { success: true, apps: installedApps };

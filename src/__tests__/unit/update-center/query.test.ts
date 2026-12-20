@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  buildInstalledSourceMapFromApmCli,
   buildInstalledSourceMap,
   mergeUpdateSources,
+  parseApmCliListOutput,
+  parseApmCliUpgradableOutput,
   parseApmUpgradableOutput,
   parseAptssUpgradableOutput,
   parsePrintUrisOutput,
@@ -342,5 +345,76 @@ describe("update-center query", () => {
       ["spark-notes", { aptss: true, apm: false }],
       ["spark-player", { aptss: false, apm: true }],
     ]);
+  });
+
+  it("parses apm cli list JSON and falls back cleanly on invalid JSON", () => {
+    const output = JSON.stringify({
+      schema: 1,
+      command: "list",
+      mode: "upgradable",
+      packages: [
+        {
+          name: "spark-music",
+          candidate_version: "5.0.0",
+          installed_version: "4.5.0",
+          architecture: "arm64",
+          installed: true,
+          upgradable: true,
+        },
+        {
+          name: "spark-weather",
+          candidate_version: "2.0.0",
+          installed_version: "1.0.0",
+          architecture: "amd64",
+          installed: true,
+          upgradable: false,
+        },
+      ],
+    });
+
+    expect(parseApmCliListOutput(output)).toHaveLength(2);
+    expect(parseApmCliUpgradableOutput(output)).toEqual([
+      {
+        pkgname: "spark-music",
+        source: "apm",
+        currentVersion: "4.5.0",
+        nextVersion: "5.0.0",
+        arch: "arm64",
+      },
+    ]);
+    expect(parseApmCliListOutput("not json")).toBeNull();
+    expect(parseApmCliUpgradableOutput("not json")).toBeNull();
+  });
+
+  it("builds installed-source map from apm cli installed JSON", () => {
+    const dpkgOutput = ["spark-notes\tinstall ok installed", ""].join("\n");
+    const apmCliOutput = JSON.stringify({
+      schema: 1,
+      command: "list",
+      mode: "installed",
+      packages: [
+        {
+          name: "spark-weather",
+          installed: true,
+          installed_version: "3.0.0",
+        },
+        { name: "not-installed", installed: false },
+      ],
+    });
+
+    expect(
+      Array.from(
+        buildInstalledSourceMapFromApmCli(
+          dpkgOutput,
+          apmCliOutput,
+        )?.entries() ?? [],
+      ),
+    ).toEqual([
+      ["spark-notes", { aptss: true, apm: false }],
+      ["spark-weather", { aptss: false, apm: true }],
+    ]);
+    expect(
+      buildInstalledSourceMapFromApmCli(dpkgOutput, "not json"),
+    ).toBeNull();
   });
 });

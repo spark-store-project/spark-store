@@ -652,4 +652,100 @@ describe("update-center load items", () => {
     ]);
     expect(runCommand).not.toHaveBeenCalledWith("apm", ["list", "--installed"]);
   });
+
+  it("uses apm cli list when available", async () => {
+    const { loadUpdateCenterItems } = await loadUpdateCenterModule({
+      "https://erotica.spark-app.store/amd64-apm/categories.json": {
+        tools: { zh: "Tools" },
+      },
+      "https://erotica.spark-app.store/amd64-apm/tools/applist.json": [
+        { Name: "Spark Clock", Pkgname: "spark-clock" },
+      ],
+    });
+
+    const runCommand = vi.fn(async (command: string, args: string[]) => {
+      const key = `${command} ${args.join(" ")}`;
+
+      if (key === WHICH_APM_KEY) {
+        return { code: 0, stdout: "/usr/bin/apm\n", stderr: "" };
+      }
+
+      if (key === "apm cli list --upgradable") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            schema: 1,
+            command: "list",
+            mode: "upgradable",
+            packages: [
+              {
+                name: "spark-clock",
+                installed: true,
+                installed_version: "1.0.0",
+                candidate_version: "2.0.0",
+                architecture: "amd64",
+                upgradable: true,
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+
+      if (key === "apm cli list --installed") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            schema: 1,
+            command: "list",
+            mode: "installed",
+            packages: [
+              {
+                name: "spark-clock",
+                installed: true,
+                installed_version: "1.0.0",
+                architecture: "amd64",
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+
+      if (
+        key ===
+        "bash -lc env LANGUAGE=en_US apm download spark-clock --print-uris"
+      ) {
+        return {
+          code: 0,
+          stdout:
+            "'https://d.spark-app.store/amd64-apm/tools/spark-clock/spark-clock_2.0.0_amd64.deb' ./spark-clock_2.0.0_amd64.deb 1234",
+          stderr: "",
+        };
+      }
+
+      throw new Error(`Unexpected command ${key}`);
+    });
+
+    const result = await loadUpdateCenterItems("apm", runCommand);
+
+    expect(result.items).toMatchObject([
+      {
+        pkgname: "spark-clock",
+        source: "apm",
+        currentVersion: "1.0.0",
+        nextVersion: "2.0.0",
+        arch: "amd64",
+        downloadUrl:
+          "https://d.spark-app.store/amd64-apm/tools/spark-clock/spark-clock_2.0.0_amd64.deb",
+        fileName: "spark-clock_2.0.0_amd64.deb",
+        size: 1234,
+      },
+    ]);
+    expect(runCommand).not.toHaveBeenCalledWith("apm", [
+      "list",
+      "--upgradable",
+    ]);
+    expect(runCommand).not.toHaveBeenCalledWith("apm", ["list", "--installed"]);
+  });
 });

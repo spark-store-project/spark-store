@@ -1,42 +1,19 @@
 #!/usr/bin/env bash
 
-get_script_dir() {
-    local source="${BASH_SOURCE[0]}"
-    while [ -L "$source" ]; do
-        local dir="$(cd -P "$(dirname "$source")" && pwd)"
-        source="$(readlink "$source")"
-        [[ $source != /* ]] && source="$dir/$source"
+_spark_apm_compat_load() {
+    local lib="${SPARK_APM_COMPAT_LIB:-}" dir
+    [ -n "$lib" ] && [ -r "$lib" ] && { . "$lib"; return 0; }
+    dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    for lib in \
+        "/opt/durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../bashimport/spark-apm-compat.sh" \
+        "$dir/../../durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../tool/bashimport/spark-apm-compat.sh"; do
+        [ -r "$lib" ] && { . "$lib"; return 0; }
     done
-    local dir="$(cd -P "$(dirname "$source")" && pwd)"
-    echo "$dir"
-}
-
-find_apm_launcher() {
-    local script_dir="$1"
-    local paths=(
-        "${script_dir}/../extras/shell-helper/apm-launcher"
-        "/home/momen/Desktop/apm-app-store/extras/shell-helper/apm-launcher"
-        "/opt/apm-store/extras/shell-helper/apm-launcher"
-        "/usr/local/bin/apm-launcher"
-    )
-    
-    for path in "${paths[@]}"; do
-        if [[ -f "$path" ]]; then
-            echo "$path"
-            return 0
-        fi
-    done
-    
     return 1
 }
-
-SCRIPT_DIR="$(get_script_dir)"
-APM_LAUNCHER="$(find_apm_launcher "$SCRIPT_DIR")"
-
-if [[ -z "$APM_LAUNCHER" ]]; then
-    echo "Error: apm-launcher not found" >&2
-    exit 1
-fi
+_spark_apm_compat_load || true
 
 SHOW_DESKTOP=false
 
@@ -86,12 +63,7 @@ if [[ "$SHOW_DESKTOP" == "true" ]]; then
     echo "正在扫描已安装包中的桌面应用..."
     echo ""
     
-    installed_pkgs=$(apm list --installed 2>/dev/null | \
-        sed 's/\x1b\[[0-9;]*m//g' | \
-        grep -vE "^Listing|^$|^\[INFO\]|^警告" | \
-        grep "/" | \
-        awk '{split($1,a,"/"); print a[1]}' | \
-        sort)
+    installed_pkgs=$(spark_apm_installed_names | sort)
     
     if [[ -z "$installed_pkgs" ]]; then
         echo "未找到匹配的已安装包"
@@ -104,43 +76,26 @@ if [[ "$SHOW_DESKTOP" == "true" ]]; then
     while IFS= read -r pkgname; do
         [[ -z "$pkgname" ]] && continue
         
-        desktop_files=$("$APM_LAUNCHER" list "$pkgname" 2>/dev/null)
-        
-        if [[ -n "$desktop_files" ]]; then
-            IFS=',' read -ra files <<< "$desktop_files"
-            for df in "${files[@]}"; do
-                app_name=$(get_desktop_name "$df")
-                if [[ -n "$app_name" ]]; then
-                    pkg_info=$(apm show "$pkgname" 2>/dev/null)
-                    version=$(echo "$pkg_info" | grep "^Version:" | cut -d: -f2 | xargs)
-                    arch=$(echo "$pkg_info" | grep "^Architecture:" | cut -d: -f2 | xargs)
-                    description=$(echo "$pkg_info" | grep "^Description:" | cut -d: -f2- | xargs)
-                    
-                    [[ -z "$arch" ]] && arch="amd64"
-                    
-                    if [[ -n "$SEARCH_KEYWORD" ]]; then
-                        if [[ "$app_name" =~ $SEARCH_KEYWORD ]] || [[ "$pkgname" =~ $SEARCH_KEYWORD ]]; then
-                            printf "%-35s %-20s %-10s | %s\n" "$pkgname" "$version" "$arch" "$app_name"
-                        fi
-                    else
-                        printf "%-35s %-20s %-10s | %s\n" "$pkgname" "$version" "$arch" "$app_name"
-                    fi
+        IFS=$'\t' read -r version arch description < <(spark_apm_show_summary "$pkgname")
+        [[ -z "$arch" ]] && arch="amd64"
+
+        while IFS=$'\t' read -r df app_name _icon; do
+            [[ -n "$df" && -n "$app_name" ]] || continue
+            if [[ -n "$SEARCH_KEYWORD" ]]; then
+                if [[ "$app_name" =~ $SEARCH_KEYWORD ]] || [[ "$pkgname" =~ $SEARCH_KEYWORD ]]; then
+                    printf "%-35s %-20s %-10s | %s\n" "$pkgname" "$version" "$arch" "$app_name"
                 fi
-            done
-        fi
+            else
+                printf "%-35s %-20s %-10s | %s\n" "$pkgname" "$version" "$arch" "$app_name"
+            fi
+        done < <(spark_apm_desktop_entries "$pkgname")
     done <<< "$installed_pkgs"
     
     exit 0
 fi
 
 if [[ -n "$SEARCH_KEYWORD" ]]; then
-    installed_pkgs=$(apm list --installed 2>/dev/null | \
-        sed 's/\x1b\[[0-9;]*m//g' | \
-        grep -vE "^Listing|^$|^\[INFO\]|^警告" | \
-        grep "/" | \
-        awk '{split($1,a,"/"); print a[1]}' | \
-        grep -i "${SEARCH_KEYWORD}" | \
-        sort)
+    installed_pkgs=$(spark_apm_installed_names | grep -i "${SEARCH_KEYWORD}" | sort)
     
     if [[ -z "$installed_pkgs" ]]; then
         echo "未找到匹配的已安装包"
@@ -153,10 +108,7 @@ if [[ -n "$SEARCH_KEYWORD" ]]; then
     while IFS= read -r pkgname; do
         [[ -z "$pkgname" ]] && continue
         
-        pkg_info=$(apm show "$pkgname" 2>/dev/null)
-        version=$(echo "$pkg_info" | grep "^Version:" | cut -d: -f2 | xargs)
-        arch=$(echo "$pkg_info" | grep "^Architecture:" | cut -d: -f2 | xargs)
-        description=$(echo "$pkg_info" | grep "^Description:" | cut -d: -f2- | xargs)
+        IFS=$'\t' read -r version arch description < <(spark_apm_show_summary "$pkgname")
         
         [[ -z "$arch" ]] && arch="amd64"
         
@@ -167,21 +119,11 @@ if [[ -n "$SEARCH_KEYWORD" ]]; then
 fi
 
 if [[ "$SHOW_DESKTOP" == "false" && -z "$SEARCH_KEYWORD" ]]; then
-    apm list --installed 2>/dev/null | \
-        sed 's/\x1b\[[0-9;]*m//g' | \
-        grep -vE "^Listing|^$|^\[INFO\]|^警告" | \
-        grep "/" | \
-        awk '{
-            n = split($0, parts, "/")
-            pkgname = parts[1]
-            if (pkgname == "") next
-            version = $2
-            sub(/,.*/, "", version)
-            arch = $3
-            match($0, /\[(.+)\]/, m)
-            flags = m[1]
-            printf "%-35s %-20s %-8s [%s]\n", pkgname, version, arch, flags
-        }' | sort
+    spark_apm_installed_records | \
+        while IFS=$'\t' read -r pkgname version arch flags; do
+            [[ -n "$pkgname" ]] || continue
+            printf "%-35s %-20s %-8s [%s]\n" "$pkgname" "$version" "$arch" "$flags"
+        done | sort
     
     exit 0
 fi

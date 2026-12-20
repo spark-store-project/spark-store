@@ -102,7 +102,87 @@ export const resolveDesktopIcon = (pkgname: string): string => {
   );
 };
 
+const resolveApmIconViaCli = (pkgname: string): string => {
+  const result = spawnSync("apm", ["cli", "entries", pkgname]);
+  if (result.error || result.status !== 0) {
+    return "";
+  }
+
+  try {
+    const parsed = JSON.parse(result.stdout.toString()) as {
+      schema?: unknown;
+      packages?: unknown;
+    };
+    if (parsed?.schema !== 1 || !Array.isArray(parsed.packages)) {
+      return "";
+    }
+    const packageEntry = parsed.packages.find(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" &&
+        item !== null &&
+        (item as Record<string, unknown>).package === pkgname,
+    );
+    if (!packageEntry) {
+      return "";
+    }
+    const applications = Array.isArray(packageEntry.applications)
+      ? packageEntry.applications.filter(
+          (item): item is Record<string, unknown> =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>).icon === "string",
+        )
+      : [];
+    const icons = Array.isArray(packageEntry.icons)
+      ? packageEntry.icons.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [];
+
+    for (const application of applications) {
+      const iconName = (application.icon as string).trim();
+      if (!iconName) {
+        continue;
+      }
+      if (path.isAbsolute(iconName)) {
+        if (fs.existsSync(iconName)) {
+          return iconName;
+        }
+        continue;
+      }
+      const matchingIcon = icons.find((iconPath) => {
+        const base = path.basename(iconPath);
+        return (
+          base === iconName ||
+          base === `${iconName}.png` ||
+          base === `${iconName}.svg`
+        );
+      });
+      if (matchingIcon && fs.existsSync(matchingIcon)) {
+        return matchingIcon;
+      }
+      const hostIcon = resolveIconName(iconName, [
+        `/usr/share/pixmaps/${iconName}.png`,
+        `/usr/share/icons/hicolor/48x48/apps/${iconName}.png`,
+        `/usr/share/icons/hicolor/scalable/apps/${iconName}.svg`,
+      ]);
+      if (hostIcon) {
+        return hostIcon;
+      }
+    }
+  } catch {
+    return "";
+  }
+
+  return "";
+};
+
 export const resolveApmIcon = (pkgname: string): string => {
+  const cliIcon = resolveApmIconViaCli(pkgname);
+  if (cliIcon) {
+    return cliIcon;
+  }
+
   const apmRoots = [...APM_BASE_PATHS, "/opt/apps"];
 
   for (const apmRoot of apmRoots) {

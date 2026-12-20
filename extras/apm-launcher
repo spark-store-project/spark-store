@@ -6,34 +6,31 @@ log.warn()  { echo "WARN: $*"; }
 log.error() { echo "ERROR: $*"; }
 log.debug() { :; }  # APM 场景下可禁用 debug 日志
 
-# APM 2.0 新布局优先，旧 ACE 布局兜底
-function apm_desktop_dir() {
-    local pkg_name="$1" root desktop_dir
-    for root in /var/lib/apm /var/lib/apm/apm/files/ace-env/var/lib/apm; do
-        desktop_dir="${root}/${pkg_name}/entries/applications"
-        if [ -d "$desktop_dir" ]; then
-            printf '%s\n' "$desktop_dir"
-            return 0
-        fi
+_spark_apm_compat_load() {
+    local lib="${SPARK_APM_COMPAT_LIB:-}" dir
+    [ -n "$lib" ] && [ -r "$lib" ] && { . "$lib"; return 0; }
+    dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    for lib in \
+        "/opt/durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../bashimport/spark-apm-compat.sh" \
+        "$dir/../../durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../tool/bashimport/spark-apm-compat.sh"; do
+        [ -r "$lib" ] && { . "$lib"; return 0; }
     done
     return 1
 }
+_spark_apm_compat_load || true
 
 # ===== APM 专用桌面文件扫描（单文件）=====
 function scan_apm_desktop_log() {
     unset desktop_file_path
-    local pkg_name="$1"
-    local desktop_dir
-    desktop_dir="$(apm_desktop_dir "$pkg_name")" || return 1
-
-    while IFS= read -r -d '' path; do
+    local pkg_name="$1" path _name _icon
+    while IFS=$'\t' read -r path _name _icon; do
         [ -f "$path" ] || continue
-        if ! grep -q 'NoDisplay=true' "$path" 2>/dev/null; then
-            log.info "Found valid APM desktop file: $path"
-            export desktop_file_path="$path"
-            return 0
-        fi
-    done < <(find "$desktop_dir" -name "*.desktop" -type f -print0 2>/dev/null)
+        log.info "Found valid APM desktop file: $path"
+        export desktop_file_path="$path"
+        return 0
+    done < <(spark_apm_desktop_entries "$pkg_name")
 
     return 1
 }
@@ -41,17 +38,11 @@ function scan_apm_desktop_log() {
 # ===== APM 专用桌面文件扫描（多文件列表）=====
 function scan_apm_desktop_list() {
     local pkg_name="$1"
-    local desktop_dir
     local result=""
-
-    desktop_dir="$(apm_desktop_dir "$pkg_name")" || { echo ""; return; }
-
-    while IFS= read -r -d '' path; do
-        [ -f "$path" ] || continue
-        if ! grep -q 'NoDisplay=true' "$path" 2>/dev/null; then
-            result+="${path},"
-        fi
-    done < <(find "$desktop_dir" -name "*.desktop" -type f -print0 2>/dev/null)
+    local path _name _icon
+    while IFS=$'\t' read -r path _name _icon; do
+        [ -n "$path" ] && result+="${path},"
+    done < <(spark_apm_desktop_entries "$pkg_name")
 
     echo "${result%,}"
 }
@@ -70,7 +61,7 @@ function launch_app() {
 }
 
 # 导出函数供 ACE 环境调用
-export -f apm_desktop_dir launch_app scan_apm_desktop_log scan_apm_desktop_list log.info log.error
+export -f launch_app scan_apm_desktop_log scan_apm_desktop_list log.info log.error
 
 # ===== 主逻辑 =====
 [ $# -lt 2 ] && {

@@ -1,6 +1,21 @@
 #!/bin/bash
 # ===== ACE环境配置 =====
 
+_spark_apm_compat_load() {
+    local lib="${SPARK_APM_COMPAT_LIB:-}" dir
+    [ -n "$lib" ] && [ -r "$lib" ] && { . "$lib"; return 0; }
+    dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    for lib in \
+        "/opt/durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../bashimport/spark-apm-compat.sh" \
+        "$dir/../../durapps/spark-store/bin/bashimport/spark-apm-compat.sh" \
+        "$dir/../tool/bashimport/spark-apm-compat.sh"; do
+        [ -r "$lib" ] && { . "$lib"; return 0; }
+    done
+    return 1
+}
+_spark_apm_compat_load || true
+
 readonly ACE_ENVIRONMENTS=(
     "bookworm-run:amber-ce-bookworm"
     "trixie-run:amber-ce-trixie"
@@ -110,10 +125,7 @@ try_native_uninstall() {
         
         # APM 2.0 原生安装的包不在 dpkg 数据库里，优先按 APM 卸载
         if command -v apm >/dev/null 2>&1 &&
-            apm list --installed 2>/dev/null |
-                sed 's/\x1b\[[0-9;]*m//g' |
-                cut -d/ -f1 |
-                grep -Fxq -- "$PACKAGE_NAME"; then
+            spark_apm_is_installed "$PACKAGE_NAME"; then
             echo "----------------------------------------"
             echo "在本地 APM 环境中找到了安装"
             echo "----------------------------------------"

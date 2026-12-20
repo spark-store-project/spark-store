@@ -9,7 +9,10 @@ import { SHELL_CALLER_PATH } from "../shared-installer";
 import { findExecutable, SUPER_USER_COMMAND_CANDIDATES } from "../superuser";
 import {
   buildInstalledSourceMap,
+  buildInstalledSourceMapFromApmCli,
   mergeUpdateSources,
+  parseApmCliListOutput,
+  parseApmCliUpgradableOutput,
   parseApmUpgradableOutput,
   parseAptssUpgradableOutput,
   parsePrintUrisOutput,
@@ -376,6 +379,30 @@ const isCommandAvailable = async (
   return result.code === 0 && result.stdout.trim().length > 0;
 };
 
+interface ApmListQueryResult {
+  result: UpdateCenterCommandResult;
+  viaCli: boolean;
+}
+
+const queryApmList = async (
+  runCommand: UpdateCenterCommandRunner,
+  modeArgs: string[],
+): Promise<ApmListQueryResult> => {
+  try {
+    const cliResult = await runCommand("apm", ["cli", "list", ...modeArgs]);
+    if (
+      cliResult.code === 0 &&
+      parseApmCliListOutput(cliResult.stdout) !== null
+    ) {
+      return { result: cliResult, viaCli: true };
+    }
+  } catch {
+    // 旧版 APM 没有 `apm cli`；继续尝试旧的人类可读输出。
+  }
+  const legacyResult = await runCommand("apm", ["list", ...modeArgs]);
+  return { result: legacyResult, viaCli: false };
+};
+
 export const loadUpdateCenterItems = async (
   storeFilter: StoreFilter = "both",
   runCommand: UpdateCenterCommandRunner = runCommandCapture,
@@ -395,6 +422,21 @@ export const loadUpdateCenterItems = async (
     `[UpdateCenter] sparkEnabled=${sparkEnabled}, apmEnabled=${apmEnabled}`,
   );
 
+  const [apmUpgradableQuery, apmInstalledQuery] = await Promise.all([
+    apmEnabled
+      ? queryApmList(runCommand, ["--upgradable"])
+      : Promise.resolve<ApmListQueryResult>({
+          result: { code: 0, stdout: "", stderr: "" },
+          viaCli: false,
+        }),
+    apmEnabled
+      ? queryApmList(runCommand, ["--installed"])
+      : Promise.resolve<ApmListQueryResult>({
+          result: { code: 0, stdout: "", stderr: "" },
+          viaCli: false,
+        }),
+  ]);
+
   const [aptssResult, apmResult, aptssInstalledResult, apmInstalledResult] =
     await Promise.all([
       sparkEnabled
@@ -403,18 +445,14 @@ export const loadUpdateCenterItems = async (
             APTSS_LIST_UPGRADABLE_COMMAND.args,
           )
         : Promise.resolve({ code: 0, stdout: "", stderr: "" }),
-      apmEnabled
-        ? runCommand("apm", ["list", "--upgradable"])
-        : Promise.resolve({ code: 0, stdout: "", stderr: "" }),
+      Promise.resolve(apmUpgradableQuery.result),
       sparkEnabled
         ? runCommand(
             DPKG_QUERY_INSTALLED_COMMAND.command,
             DPKG_QUERY_INSTALLED_COMMAND.args,
           )
         : Promise.resolve({ code: 0, stdout: "", stderr: "" }),
-      apmEnabled
-        ? runCommand("apm", ["list", "--installed"])
-        : Promise.resolve({ code: 0, stdout: "", stderr: "" }),
+      Promise.resolve(apmInstalledQuery.result),
     ]);
 
   logger.debug(
@@ -452,7 +490,9 @@ export const loadUpdateCenterItems = async (
       : [];
   const apmItems =
     apmEnabled && apmResult.code === 0
-      ? parseApmUpgradableOutput(apmResult.stdout)
+      ? apmUpgradableQuery.viaCli
+        ? (parseApmCliUpgradableOutput(apmResult.stdout) ?? [])
+        : parseApmUpgradableOutput(apmResult.stdout)
       : [];
   logger.debug(
     `[UpdateCenter] parsed aptssItems count=${aptssItems.length}`,
@@ -463,12 +503,20 @@ export const loadUpdateCenterItems = async (
     apmItems.map((i) => `${i.pkgname} ${i.currentVersion}->${i.nextVersion}`),
   );
 
-  const installedSources = buildInstalledSourceMap(
+  const dpkgInstalledOutput =
     aptssAvailable && aptssInstalledResult.code === 0
       ? aptssInstalledResult.stdout
-      : "",
-    apmInstalledResult.code === 0 ? apmInstalledResult.stdout : "",
-  );
+      : "";
+  const installedSources =
+    apmEnabled && apmInstalledResult.code === 0 && apmInstalledQuery.viaCli
+      ? (buildInstalledSourceMapFromApmCli(
+          dpkgInstalledOutput,
+          apmInstalledResult.stdout,
+        ) ?? buildInstalledSourceMap(dpkgInstalledOutput, ""))
+      : buildInstalledSourceMap(
+          dpkgInstalledOutput,
+          apmInstalledResult.code === 0 ? apmInstalledResult.stdout : "",
+        );
   logger.debug(`[UpdateCenter] installedSources size=${installedSources.size}`);
 
   const [categorizedAptssItems, categorizedApmItems] = await Promise.all([
