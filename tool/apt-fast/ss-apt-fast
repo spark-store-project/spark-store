@@ -327,17 +327,42 @@ is_interrupted() {
     [ "$1" = "130" ] || [ "$1" = "143" ] || [ "$1" = "129" ]
 }
 
+# 配置文件最终会被 root source，必须是 root 所有的普通文件，且所在目录不能被
+# 非 root 写入；否则本地用户可以替换配置，从而以 root 执行任意 shell。
+config_file_is_safe() {
+    local file="$1" dir owner mode
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    owner="$(stat -c '%u' -- "$file" 2>/dev/null)" || return 1
+    [ "$owner" = "0" ] || return 1
+    mode="$(stat -c '%a' -- "$file" 2>/dev/null)" || return 1
+    (( (8#$mode & 8#022) == 0 )) || return 1
+
+    dir="$(dirname -- "$file")"
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    owner="$(stat -c '%u' -- "$dir" 2>/dev/null)" || return 1
+    [ "$owner" = "0" ] || return 1
+    mode="$(stat -c '%a' -- "$dir" 2>/dev/null)" || return 1
+    (( (8#$mode & 8#022) == 0 )) || return 1
+    return 0
+}
+
 # 定义默认的配置文件列表（按加载顺序排列）
 CONFIG_FILES=(
-    "/tmp/aptss-conf/apt-fast.conf"  # 原始配置文件位置
-    "/etc/aptss/apt-fast.conf"             # 系统级配置
+    "/usr/share/aptss/apt-fast.conf"          # 包内默认配置
+    "/var/lib/aptss/conf/apt-fast.conf"       # root 下载的在线配置
+    "/etc/aptss/apt-fast.conf"                # 系统管理员覆盖
 )
 
 
 # 按顺序加载所有配置文件
 for conf_file in "${CONFIG_FILES[@]}"; do
-    if [ -e "$conf_file" ]; then
-        source "$conf_file"
+    if [ -e "$conf_file" ] || [ -L "$conf_file" ]; then
+        if config_file_is_safe "$conf_file"; then
+            source "$conf_file"
+        else
+            msg "Ignoring unsafe config file: $conf_file (must be a root-owned regular file and not group/world writable)" "warning"
+            msg "忽略不安全的配置文件：$conf_file（必须是 root 所有，且组/其他用户不可写）" "warning"
+        fi
     fi
 done
 
