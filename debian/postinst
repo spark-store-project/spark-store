@@ -22,7 +22,8 @@ case "$1" in
 			;;
 		esac
 
-		mkdir -p /var/lib/aptss/lists
+		# apt-fast.conf 只能由 root 写入；确保 conf 目录存在且权限正确。
+		install -d -m 0755 -o root -g root /var/lib/aptss /var/lib/aptss/lists /var/lib/aptss/conf
 
 		#  Remove the sources.list file
 		rm -f /etc/apt/sources.list.d/sparkstore.list

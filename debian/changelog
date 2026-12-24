@@ -1,5 +1,18 @@
 spark-store (5.4.0) UNRELEASED; urgency=medium
 
+  * 安全修复（本地提权，CWE-379 / CWE-250）：apt-fast 配置不再使用
+    可被本地用户抢先创建的 /tmp/aptss-conf，改存 root 专用的
+    /var/lib/aptss/conf（同步 aptss 5.3.10）。在线配置下载改为在目标
+    目录内创建临时文件、设置 root:root 0644 后原子替换；ss-apt-fast
+    读取前校验配置文件是 root 所有的普通文件、非符号链接、组/其他用户
+    不可写，且所在目录同样不可被非 root 写入。
+  * 新增包内默认配置 /usr/share/aptss/apt-fast.conf。非 root 进程在
+    /var/lib 下的在线配置缺失时静默使用默认值，不再尝试写入 root 目录
+    或输出权限错误。
+  * 收紧 store.spark-app.spark-store 和 store.spark-app.ssinstall 两个
+    polkit 策略：allow_any/allow_inactive 改为 auth_admin，保留
+    allow_active=yes；本地活动桌面会话中的商店安装、卸载和更新检查仍然
+    免密，无桌面服务账号、cron、SSH 等会话不再能直接提权。
   * 适配 APM 新的机器接口 `apm cli`：
     - 更新中心、已安装应用列表、图标解析优先使用
       `apm cli list/show/entries` 的 JSON 输出；旧版 APM 没有该接口或命令
@@ -10,7 +23,7 @@ spark-store (5.4.0) UNRELEASED; urgency=medium
   * 配合 APM 将 icon/desktop/mime/schema 缓存刷新与失效链接清理改为后台
     延迟执行，安装/卸载事务不再等待这些派生缓存。
 
- -- shenmo <shenmo@spark-app.store>  Sun, 20 Dec 2026 12:50:00 +0800
+ -- shenmo <shenmo@spark-app.store>  Fri, 25 Dec 2026 00:20:00 +0800
 
 spark-store (5.3.9) UNRELEASED; urgency=medium
 

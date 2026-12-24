@@ -2,6 +2,8 @@
 
 SPARK_DOWNLOAD_SERVER_URL="https://d.spark-app.store/"
 SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL="d.spark-app.store"
+APTSS_CONF_DIR="/var/lib/aptss/conf"
+APTSS_CONF_FILE="${APTSS_CONF_DIR}/apt-fast.conf"
 
 # 项目级 UA：按脚本所属包取版本（aptss 或 spark-store）
 _aptss_ua_lib="${BASH_SOURCE[0]%/*}/bashimport/aptss-ua.sh"
@@ -13,6 +15,11 @@ else
 fi
 unset _aptss_ua_lib
 export APTSS_USER_AGENT
+
+APTSS_IS_ROOT=0
+if [ "$(id -u)" = "0" ]; then
+    APTSS_IS_ROOT=1
+fi
 
 if [[ "$IS_APM_ENV" = "" ]] ;then
 UPSTREAM_CATOGARY="sparkstore"
@@ -73,18 +80,69 @@ is_empty_dir(){
 }
 
 function update_list(){
-curl -L --progress-bar --user-agent "$APTSS_USER_AGENT" -o  /opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d/aptss.list "${SPARK_DOWNLOAD_SERVER_URL}/${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list"
-log.info "${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list update done"  
+    if [ "$APTSS_IS_ROOT" != "1" ]; then
+        return 0
+    fi
+    curl -L --progress-bar --user-agent "$APTSS_USER_AGENT" -o  /opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d/aptss.list "${SPARK_DOWNLOAD_SERVER_URL}/${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list"
+    log.info "${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list update done"
 }
 
 function update_conf(){
-mkdir -p /tmp/aptss-conf/
-curl -L  --progress-bar --user-agent "$APTSS_USER_AGENT" -o  /tmp/aptss-conf/apt-fast.conf "${SPARK_DOWNLOAD_SERVER_URL}/apt-fast.conf"
-log.info "apt-fast.conf update done"
-chmod -R 755 /tmp/aptss-conf  
+    # apt-fast.conf 最终会被 ss-apt-fast 以 root 身份 source，只能由 root 写入。
+    # 非 root 调用时直接跳过，ss-apt-fast 会回退到包内默认配置。
+    if [ "$APTSS_IS_ROOT" != "1" ]; then
+        return 0
+    fi
+
+    if [ -L "$APTSS_CONF_DIR" ]; then
+        log.warn "检测到 $APTSS_CONF_DIR 是符号链接，拒绝更新 apt-fast.conf"
+        return 1
+    fi
+    if [ -L "$APTSS_CONF_FILE" ]; then
+        log.warn "检测到 $APTSS_CONF_FILE 是符号链接，拒绝更新 apt-fast.conf"
+        return 1
+    fi
+
+    if ! install -d -m 0755 -o root -g root "$APTSS_CONF_DIR"; then
+        log.warn "无法创建 $APTSS_CONF_DIR，跳过 apt-fast.conf 更新"
+        return 1
+    fi
+
+    local tmp_conf
+    tmp_conf="$(mktemp "$APTSS_CONF_DIR/.apt-fast.conf.XXXXXX")" || {
+        log.warn "无法在 $APTSS_CONF_DIR 创建临时文件，跳过 apt-fast.conf 更新"
+        return 1
+    }
+
+    if ! curl -fL --progress-bar --user-agent "$APTSS_USER_AGENT" -o "$tmp_conf" "${SPARK_DOWNLOAD_SERVER_URL}/apt-fast.conf"; then
+        rm -f -- "$tmp_conf"
+        log.warn "apt-fast.conf 下载失败，保留现有配置"
+        return 1
+    fi
+
+    if [ ! -s "$tmp_conf" ]; then
+        rm -f -- "$tmp_conf"
+        log.warn "apt-fast.conf 内容为空，保留现有配置"
+        return 1
+    fi
+
+    if ! chown root:root "$tmp_conf" || ! chmod 0644 "$tmp_conf"; then
+        rm -f -- "$tmp_conf"
+        log.warn "无法设置 apt-fast.conf 的属主/权限，保留现有配置"
+        return 1
+    fi
+
+    # 同目录内 rename，原子替换旧配置，避免下载中途被读取。
+    if ! mv -f -- "$tmp_conf" "$APTSS_CONF_FILE"; then
+        rm -f -- "$tmp_conf"
+        log.warn "无法更新 $APTSS_CONF_FILE，保留现有配置"
+        return 1
+    fi
+
+    log.info "apt-fast.conf update done"
 }
 
-if [ "$(id -u)" != "0" ];then
+if [ "$APTSS_IS_ROOT" != "1" ];then
 #############################无root权限时
 echo -e "\e[1;32m${TRANSHELL_CONTENT_RUNNING_IN_NOT_ROOT_USER}\e[0m"
 
@@ -97,9 +155,8 @@ find /opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d -xtype l -delete
 
 fi
 
-if [ ! -e "/tmp/aptss-conf/apt-fast.conf" ];then
+if [ ! -e "$APTSS_CONF_FILE" ] && [ "$APTSS_IS_ROOT" = "1" ];then
 ###刷新apt-fast配置
-mkdir -p /tmp/aptss-conf/
 echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
 echo
 update_conf
@@ -109,12 +166,13 @@ fi
 
 if [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_${STORE_URL}_Packages" ] && [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_aarch64-store_Packages" ] && [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_store_Packages" ];then
 
-mkdir -p /tmp/aptss-conf/
-echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
-echo
+if [ "$APTSS_IS_ROOT" = "1" ];then
+    echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
+    echo
 
-update_list
-update_conf 
+    update_list
+    update_conf
+fi
 
 #只更新星火源
 
@@ -143,13 +201,13 @@ fi
 
 elif [ "$1" = "ssupdate" ];then
 
-mkdir -p /tmp/aptss-conf/
-echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
-echo
- 
+if [ "$APTSS_IS_ROOT" = "1" ];then
+    echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
+    echo
 
-update_list
-update_conf
+    update_list
+    update_conf
+fi
  
 /usr/bin/apt update -c /opt/durapps/spark-store/bin/apt-fast-conf/aptss-apt.conf -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" -o Dir::Etc::sourcelist="/opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d/aptss.list"
 
@@ -157,10 +215,12 @@ update_conf
 
 elif [ "$1" = "update" ];then
 
-echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
-echo
-update_list
-update_conf
+if [ "$APTSS_IS_ROOT" = "1" ];then
+    echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
+    echo
+    update_list
+    update_conf
+fi
 ### 额外一份拿来给aptss自动补全用
 
                 ${SS_APT_FAST} "$@" -c /opt/durapps/spark-store/bin/apt-fast-conf/aptss-apt.conf
