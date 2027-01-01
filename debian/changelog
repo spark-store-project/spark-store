@@ -1,3 +1,18 @@
+spark-store (5.4.1) UNRELEASED; urgency=medium
+
+  * 同步 aptss 5.3.11 的内置脚本：
+    - 修正镜像组匹配：同一主机同时出现在通用镜像组和 GXDE 专用镜像组时，
+      选择匹配前缀最长的一组并去重，避免 GXDE 软件包被改写到不同步的
+      Debian 镜像而下载到哈希不一致的文件；
+    - download-only 下载器返回非零时不再直接失败，改为记录后交由 apt 补齐
+      缺失的包，与普通 install 一致走 apt 兜底；aria2 真正失败时仍打印警告；
+    - 在线配置/源列表下载增加 30 秒超时（--connect-timeout / --max-time，
+      可用 APTSS_CURL_CONNECT_TIMEOUT / APTSS_CURL_MAX_TIME 覆盖），列表
+      改为临时文件原子替换并加 -f，失败/空内容保留旧文件；自动刷新失败后
+      冷却 600 秒，显式 update/ssupdate 不受影响。
+
+ -- shenmo <shenmo@spark-app.store>  Thu, 01 Jan 2027 20:00:00 +0800
+
 spark-store (5.4.0) UNRELEASED; urgency=medium
 
   * 安全修复（本地提权，CWE-379 / CWE-250）：apt-fast 配置不再使用
