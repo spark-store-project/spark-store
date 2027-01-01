@@ -779,6 +779,7 @@ fi
 #      APT::Get::Assume-No .
 #      Respectively Aptitude::CmdLine::Download-Only and APT::Get::Download-Only.
 DOWNLOAD_ONLY=
+DOWNLOAD_ONLY_FALLBACK=
 while true; do
   while getopts ":dy-:" optchar; do
     case "${optchar}" in
@@ -875,7 +876,9 @@ if [ "$option" == "install" ]; then
           msg "Downloader failed (exit status $dl_rc), some packages were not downloaded" "warning"
           CLEANUP_STATE=1
           if [ -n "$DOWNLOAD_ONLY" ]; then
-            exit "$dl_rc"
+            # download-only 以前在这里直接失败；改为交给包管理器补下缺失的包，
+            # 与普通 install 一样由 apt 兜底，不把下载器失败直接抛给调用方。
+            DOWNLOAD_ONLY_FALLBACK=1
           fi
         fi
         if [ "$(find "$DLDIR" -printf . | wc -c)" -gt 1 ]; then
@@ -904,6 +907,10 @@ if [ "$option" == "install" ]; then
 
   # different problem resolving for aptitude
   if [ -z "$DOWNLOAD_ONLY" ] || [ "$(basename "${_APTMGR}")" == 'aptitude' ]; then
+    "${_APTMGR}" "${APT_SCRIPT_WARNING[@]}" "$@"
+  elif [ -n "$DOWNLOAD_ONLY_FALLBACK" ]; then
+    msg "下载器未能完整下载，交由 ${_APTMGR} 补齐" "hint"
+    msg "Downloader incomplete; falling back to ${_APTMGR} for the missing packages" "hint"
     "${_APTMGR}" "${APT_SCRIPT_WARNING[@]}" "$@"
   fi
 
