@@ -422,25 +422,50 @@ urldecode()
 # Check if mirrors are available. And if so add all mirrors to download list.
 ############ SPARK ADJUST: Now we ignore the first config for business request
 get_mirrors(){
-  # Check all mirror lists.
+  # 同一主机可能同时出现在通用镜像组（例如 https://mirrors.sdu.edu.cn/）
+  # 和专用镜像组（例如 .../GXDE/）中。优先使用匹配前缀最长的一组，
+  # 避免把 GXDE 路径错配到 Debian 镜像列表，导致下载到内容不一致的文件。
+  local mirrorstr mirror best_mirrorstr="" best_filepath="" best_len=0
+  local best_index=0 mirror_index=0
+
+  local mirrors=()
   for mirrorstr in "${MIRRORS[@]}"; do
-    # Build mirrors array from comma separated string.
     IFS=", " read -r -a mirrors <<< "$mirrorstr"
-    # Check for all mirrors if URI of $1 is from mirror. If so add all other
-    # mirrors to (resmirror) list and break all loops.
+    mirror_index=0
     for mirror in "${mirrors[@]}"; do
-      # Real expension.
-      if [[ "$1" == "$mirror"* ]]; then
-        filepath="${1#"${mirror}"}"
-        # Build list for aria download list.
-        list="${mirrors[*]:1}"
-        echo -e "${list// /${filepath}\\t}$filepath\n"
-        return 0
+      [ -z "$mirror" ] && continue
+      # 前缀更长的优先；长度相同时优先镜像组中排名更靠前（主镜像）的组。
+      if [[ "$1" == "$mirror"* ]] && { [ "${#mirror}" -gt "$best_len" ] || { [ "${#mirror}" -eq "$best_len" ] && [ "$mirror_index" -lt "$best_index" ]; }; }; then
+        best_len=${#mirror}
+        best_index=$mirror_index
+        best_filepath="${1#"${mirror}"}"
+        best_mirrorstr="$mirrorstr"
       fi
+      mirror_index=$((mirror_index + 1))
     done
   done
-  # No other mirrors found.
-  echo "$1"
+  if [ "$best_len" -eq 0 ]; then
+    # No other mirrors found.
+    echo "$1"
+    return 0
+  fi
+
+  # Build list for aria download list (tab separated mirrors, deduplicated).
+  IFS=", " read -r -a mirrors <<< "$best_mirrorstr"
+  local line="" mirrored seen=" "
+  for mirrored in "${mirrors[@]}"; do
+    [ -z "$mirrored" ] && continue
+    case "$seen" in
+      *" $mirrored "*) continue ;;
+    esac
+    seen+="$mirrored "
+    if [ -z "$line" ]; then
+      line="${mirrored}${best_filepath}"
+    else
+      line+=$'\t'"${mirrored}${best_filepath}"
+    fi
+  done
+  printf '%s\n' "$line"
 }
 
 ##########SPARK ADJUST: END
@@ -845,6 +870,14 @@ if [ "$option" == "install" ]; then
           CLEANUP_STATE=1
           exit "$dl_rc"
         fi
+        if [ "$dl_rc" -ne 0 ]; then
+          msg "下载器返回错误（退出码 $dl_rc），部分软件包未能完整下载" "warning"
+          msg "Downloader failed (exit status $dl_rc), some packages were not downloaded" "warning"
+          CLEANUP_STATE=1
+          if [ -n "$DOWNLOAD_ONLY" ]; then
+            exit "$dl_rc"
+          fi
+        fi
         if [ "$(find "$DLDIR" -printf . | wc -c)" -gt 1 ]; then
 
           # Delete incomplete/corrupted downloaded files, if any: Not recursive, as we don't expect any dirs to exist within $DLDIR.
@@ -900,6 +933,12 @@ elif [ "$option" == "download" ]; then
     dl_rc=$?
     if is_interrupted "$dl_rc"; then
       msg "下载已被中断" "warning"
+      CLEANUP_STATE=1
+      exit "$dl_rc"
+    fi
+    if [ "$dl_rc" -ne 0 ]; then
+      msg "下载器返回错误（退出码 $dl_rc），部分软件包未能完整下载" "warning"
+      msg "Downloader failed (exit status $dl_rc), some packages were not downloaded" "warning"
       CLEANUP_STATE=1
       exit "$dl_rc"
     fi

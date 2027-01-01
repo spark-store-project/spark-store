@@ -4,6 +4,15 @@ SPARK_DOWNLOAD_SERVER_URL="https://d.spark-app.store/"
 SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL="d.spark-app.store"
 APTSS_CONF_DIR="/var/lib/aptss/conf"
 APTSS_CONF_FILE="${APTSS_CONF_DIR}/apt-fast.conf"
+APTSS_SOURCE_DIR="/opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d"
+APTSS_LIST_FILE="${APTSS_SOURCE_DIR}/aptss.list"
+APTSS_UPDATE_FAILURE_STAMP="/var/lib/aptss/.aptss-update-failed"
+APTSS_LIST_RETRY_INTERVAL="${APTSS_LIST_RETRY_INTERVAL:-600}"
+
+# 在线配置/列表都很小，正常几百毫秒内即可下载完成。
+# 服务器无响应时不要让 apt 一直卡在“正在获取服务器配置和镜像列表”。
+APTSS_CURL_CONNECT_TIMEOUT="${APTSS_CURL_CONNECT_TIMEOUT:-30}"
+APTSS_CURL_MAX_TIME="${APTSS_CURL_MAX_TIME:-30}"
 
 # 项目级 UA：按脚本所属包取版本（aptss 或 spark-store）
 _aptss_ua_lib="${BASH_SOURCE[0]%/*}/bashimport/aptss-ua.sh"
@@ -79,11 +88,58 @@ is_empty_dir(){
     return `ls -A $1|wc -w`
 }
 
+should_skip_auto_update(){
+    [ -e "$APTSS_UPDATE_FAILURE_STAMP" ] || return 1
+    local failed_at now
+    failed_at="$(stat -c %Y "$APTSS_UPDATE_FAILURE_STAMP" 2>/dev/null)" || return 1
+    now="$(date +%s)"
+    [ $((now - failed_at)) -lt "$APTSS_LIST_RETRY_INTERVAL" ]
+}
+
+function aptss_curl(){
+    curl -fL --progress-bar \
+        --connect-timeout "$APTSS_CURL_CONNECT_TIMEOUT" \
+        --max-time "$APTSS_CURL_MAX_TIME" \
+        --user-agent "$APTSS_USER_AGENT" \
+        "$@"
+}
+
 function update_list(){
     if [ "$APTSS_IS_ROOT" != "1" ]; then
         return 0
     fi
-    curl -L --progress-bar --user-agent "$APTSS_USER_AGENT" -o  /opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d/aptss.list "${SPARK_DOWNLOAD_SERVER_URL}/${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list"
+
+    if ! install -d -m 0755 -o root -g root "$APTSS_SOURCE_DIR"; then
+        log.warn "无法创建 $APTSS_SOURCE_DIR，跳过 ${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list 更新"
+        return 1
+    fi
+
+    local tmp_list
+    tmp_list="$(mktemp "${APTSS_SOURCE_DIR}/.aptss.list.XXXXXX")" || {
+        log.warn "无法在 $APTSS_SOURCE_DIR 创建临时文件，跳过 ${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list 更新"
+        return 1
+    }
+
+    if ! aptss_curl -o "$tmp_list" "${SPARK_DOWNLOAD_SERVER_URL}/${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list"; then
+        rm -f -- "$tmp_list"
+        touch "$APTSS_UPDATE_FAILURE_STAMP" 2>/dev/null || true
+        log.warn "${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list 下载失败，保留现有列表"
+        return 1
+    fi
+
+    if [ ! -s "$tmp_list" ]; then
+        rm -f -- "$tmp_list"
+        log.warn "${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list 内容为空，保留现有列表"
+        return 1
+    fi
+
+    if ! chmod 0644 "$tmp_list" || ! mv -f -- "$tmp_list" "$APTSS_LIST_FILE"; then
+        rm -f -- "$tmp_list"
+        log.warn "无法更新 $APTSS_LIST_FILE，保留现有列表"
+        return 1
+    fi
+
+    rm -f -- "$APTSS_UPDATE_FAILURE_STAMP"
     log.info "${UPSTREAM_CATOGARY}${STORE_LIST_URL}.list update done"
 }
 
@@ -114,8 +170,9 @@ function update_conf(){
         return 1
     }
 
-    if ! curl -fL --progress-bar --user-agent "$APTSS_USER_AGENT" -o "$tmp_conf" "${SPARK_DOWNLOAD_SERVER_URL}/apt-fast.conf"; then
+    if ! aptss_curl -o "$tmp_conf" "${SPARK_DOWNLOAD_SERVER_URL}/apt-fast.conf"; then
         rm -f -- "$tmp_conf"
+        touch "$APTSS_UPDATE_FAILURE_STAMP" 2>/dev/null || true
         log.warn "apt-fast.conf 下载失败，保留现有配置"
         return 1
     fi
@@ -157,9 +214,13 @@ fi
 
 if [ ! -e "$APTSS_CONF_FILE" ] && [ "$APTSS_IS_ROOT" = "1" ];then
 ###刷新apt-fast配置
-echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
-echo
-update_conf
+if should_skip_auto_update; then
+    log.info "上次更新星火源失败，跳过本次自动更新配置"
+else
+    echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
+    echo
+    update_conf
+fi
 
 fi
 
@@ -167,11 +228,17 @@ fi
 if [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_${STORE_URL}_Packages" ] && [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_aarch64-store_Packages" ] && [ ! -e "/var/lib/aptss/lists/${SPARK_DOWNLOAD_SERVER_URL_NO_PROTOCOL}_store_Packages" ];then
 
 if [ "$APTSS_IS_ROOT" = "1" ];then
-    echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
-    echo
+    if should_skip_auto_update; then
+        log.info "上次更新星火源失败，跳过本次自动更新"
+    else
+        echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
+        echo
 
-    update_list
-    update_conf
+        if update_list && [ ! -e "$APTSS_CONF_FILE" ]; then
+            # 列表更新成功说明服务器可达；配置仍不存在时再尝试下载
+            update_conf
+        fi
+    fi
 fi
 
 #只更新星火源
@@ -205,8 +272,11 @@ if [ "$APTSS_IS_ROOT" = "1" ];then
     echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
     echo
 
-    update_list
-    update_conf
+    if update_list; then
+        update_conf
+    else
+        log.warn "星火源不可达，跳过本次配置更新"
+    fi
 fi
  
 /usr/bin/apt update -c /opt/durapps/spark-store/bin/apt-fast-conf/aptss-apt.conf -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" -o Dir::Etc::sourcelist="/opt/durapps/spark-store/bin/apt-fast-conf/sources.list.d/aptss.list"
@@ -218,8 +288,11 @@ elif [ "$1" = "update" ];then
 if [ "$APTSS_IS_ROOT" = "1" ];then
     echo -e "\e[1;32m${TRANSHELL_CONTENT_GETTING_SERVER_CONFIG_AND_MIRROR_LIST}\e[0m"
     echo
-    update_list
-    update_conf
+    if update_list; then
+        update_conf
+    else
+        log.warn "星火源不可达，跳过本次配置更新"
+    fi
 fi
 ### 额外一份拿来给aptss自动补全用
 
